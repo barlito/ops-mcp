@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { imageLabel, timeOf } from "../cluster/swarm";
 import type { ServiceSummary } from "../cluster/types";
-import { type GhDeployment, RequestBudget } from "../github/GitHubClient";
-import { bareTag, DeployLinkSchema, isTagRef, linkOf, matchDeployment, resolveRepo, resolveRepoRef, type SwarmFacts } from "../github/fuse";
+import { type GhDeployment, isTagRef, RequestBudget } from "../github/GitHubClient";
+import { bareTag, DeployLinkSchema, linkOf, matchDeployment, resolveRepo, resolveRepoRef, type SwarmFacts } from "../github/fuse";
 import { ToolError, defineTool, envelopeSchema, limitParam, resolveServers, resolveWindow, scopeShape } from "./contract";
 import { failureNote, fanOut } from "./fanOut";
 
@@ -42,12 +42,12 @@ interface Looked {
   reachedTags: string[];
 }
 
-const gh = (d: Item["github"]): string => (d ? ` [github #${d.deployment_id} ${d.kind} ${d.tag ?? "?"} ${d.sha} ${d.status}${d.creator ? ` by ${d.creator}` : ""}${d.run_url ? ` ${d.run_url}` : ""}]` : "");
+const gh = (d: Item["github"]): string => (d ? ` [github #${d.deployment_id} ${d.kind} ${d.tag ?? d.ref ?? "?"} ${d.sha} ${d.status}${d.creator ? ` by ${d.creator}` : ""}${d.run_url ? ` ${d.run_url}` : ""}]` : "");
 
 export const opsRecentDeploys = defineTool({
   name: "ops_recent_deploys",
   description:
-    "List the services updated in the window (newest first) with their update state (completed, rollback_completed, paused), message, and the image before and after. Use it to answer 'what changed recently' when something started failing. Swarm keeps only the last update of each service. After an automatic rollback Swarm restores the old spec and forgets the failed one: image is then the restored version and failed_image the version that failed, taken from recent failed tasks. previous_image is the image before the update otherwise (also after a manual rollback). When GitHub Deployments are configured, each update carries the matching production deployment in `github` (deployment_id for ops_deploy_impact, tag, short sha, status, run_url, creator; kind rollback when the deployment was a swarm-rollback run, whose tag comes from Swarm), and production deployments of the window with no matching current Swarm update are listed after the Swarm updates with github_only, `repo` and no image or service: Swarm keeps only the last update of a service, so an older successful deploy also appears there; look at the status (failure or error means the deploy itself failed, possibly before reaching Swarm).",
+    "List the services updated in the window (newest first) with their update state (completed, rollback_completed, paused), message, and the image before and after. Use it to answer 'what changed recently' when something started failing. Swarm keeps only the last update of each service. After an automatic rollback Swarm restores the old spec and forgets the failed one: image is then the restored version and failed_image the version that failed, taken from recent failed tasks. previous_image is the image before the update otherwise (also after a manual rollback). When GitHub Deployments are configured, each update carries the matching production deployment in `github` (deployment_id for ops_deploy_impact, tag, short sha, status, run_url, creator; kind rollback when it was a swarm-rollback run (a branch ref in a repo that also deploys tags); a deployment from a branch carries ref and the running image tag, since its tag comes from Swarm), and production deployments of the window with no matching current Swarm update are listed after the Swarm updates with github_only, `repo` and no image or service: Swarm keeps only the last update of a service, so an older successful deploy also appears there; look at the status (failure or error means the deploy itself failed, possibly before reaching Swarm).",
   inputSchema: z.object({ server: scopeShape.server, since: scopeShape.since, until: scopeShape.until, limit: limitParam(10, 20) }),
   outputSchema: envelopeSchema(ItemSchema),
   formatItem: (d: Item) => `${d.at} ${d.server} ${d.service ?? d.repo} ${d.previous_image ? `${d.previous_image} -> ` : ""}${d.image ?? "(no matching current Swarm update)"}${d.state ? ` ${d.state}` : ""}${d.failed_image ? ` (failed: ${d.failed_image})` : ""}${d.message ? ` "${d.message}"` : ""}${gh(d.github)}`,

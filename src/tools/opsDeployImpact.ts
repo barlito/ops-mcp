@@ -101,7 +101,7 @@ export const opsDeployImpact = defineTool({
     if (args.deploy_id !== undefined) {
       if (!ctx.github) throw new ToolError("backend_unavailable", "GitHub Deployments are not configured: pass ts instead of deploy_id.");
       const repo = resolveRepo(service, ctx.registry);
-      if (repo === undefined) throw new ToolError("invalid_arguments", `No repository known for ${args.service} (label fr.barlito.repo or registry stack_projects): pass ts instead of deploy_id.`);
+      if (repo === undefined) throw new ToolError("invalid_arguments", `No repository known for ${args.service} (registry stack_projects, or a stack named like the repository): pass ts instead of deploy_id.`);
       const deployment = await ctx.github.deployment(repo, args.deploy_id, { signal: ctx.signal });
       const created = Date.parse(deployment.created_at);
       const related = swarmAt >= created && swarmAt - created <= ROLLOUT_MS;

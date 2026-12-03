@@ -45,12 +45,12 @@ test("no tool output contains a fixture secret", async () => {
   }
 });
 
-test("ops_list_stacks resolves the project from the label, then the registry, and flags degraded stacks", async () => {
+test("ops_list_stacks resolves the project from the registry and flags degraded stacks", async () => {
   const { call } = await live();
   const r = await call("ops_list_stacks");
   assert.deepEqual(items(r), [
     { server: "ovh-prod-1", stack: "obs", project: "observability-stack", services: 1, state: "running", degraded: [], images: ["grafana/alloy:v1.4.0"], last_update: "2026-04-01T10:00:00.000Z" },
-    { server: "ovh-prod-1", stack: "shop", project: "barlito/shop", services: 2, state: "degraded", degraded: ["shop_web 0/1"], images: ["ghcr.io/barlito/shop:1.4.2", "ghcr.io/barlito/shop:1.5.0"], last_update: "2026-06-01T11:42:10.552Z" },
+    { server: "ovh-prod-1", stack: "shop", project: null, services: 2, state: "degraded", degraded: ["shop_web 0/1"], images: ["ghcr.io/barlito/shop:1.4.2", "ghcr.io/barlito/shop:1.5.0"], last_update: "2026-06-01T11:42:10.552Z" },
   ]);
   assert.match(r.structuredContent?.summary as string, /^2 stacks, 1 degraded; failed: lab$/);
 });

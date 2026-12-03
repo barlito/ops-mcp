@@ -20,7 +20,7 @@ const detail = (updated = "2026-06-01T11:31:00.000Z", status?: ServiceDetail["up
   running: 2,
   image: { name: "barlito/carapp", tag },
   ...(status ? { update_status: status } : {}),
-  labels: { "fr.barlito.repo": "barlito/carapp" },
+  labels: {},
   created_at: "2026-05-01T00:00:00.000Z",
   updated_at: updated,
   networks: [],
@@ -103,7 +103,7 @@ test("deploy_id takes the instant from the Swarm rollout of that deployment and 
   const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER, ts + 60_000), prom: prom({ rate: [0.1, 3.2], p95: [180, 950], starts: [0, 2] }, [], ts + 60_000), github });
   const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 10, window: "15m" });
   assert.ok(!r.isError, textOf(r));
-  assert.deepEqual(asked, [["barlito/carapp", 10]]);
+  assert.deepEqual(asked, [["carapp", 10]]);
   assert.deepEqual(r.structuredContent?.window, { from: "2026-06-01T11:16:00.000Z", to: "2026-06-01T11:46:00.000Z" });
   assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3: errors 2→42/);
 });
@@ -187,4 +187,12 @@ test("a sample capped at 5000 lines is flagged and a window under one minute is 
   const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
   assert.match(metrics(r).get("error_logs")!.note, /sampled from the newest 5000 lines/);
   assert.match(textOf(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS, window: "0m" })), /^Error \[invalid_window\]/);
+});
+
+test("a deploy_id of a branch deployment is labelled with the running image tag", async () => {
+  const github = { recentDeployments: async () => [], deployment: async () => ghDeployment({ id: 5, ref: "master", rollback: false, created_at: "2026-06-01T11:29:00Z" }) };
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER, ts + 60_000), prom: fullProm(), github });
+  const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 5 });
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3 /);
+  assert.doesNotMatch(r.structuredContent?.summary as string, /rolled back/);
 });

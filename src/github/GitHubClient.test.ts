@@ -18,7 +18,7 @@ test("lists the production deployments of the window with their latest status, s
   const stub = await startGitHubStub(routes);
   try {
     const list = await new GitHubClient(GH_TOKEN, { baseUrl: stub.url }).recentDeployments("carapp", since);
-    assert.deepEqual(list, [{ id: 2, ref: "v1.4.3", sha: "9fceb02d0ae598e95dc970b74767f19372d61af8", created_at: T0, creator: "github-actions[bot]", status: "success", run_url: "https://github.com/barlito/carapp/actions/runs/902" }]);
+    assert.deepEqual(list, [{ id: 2, ref: "v1.4.3", rollback: false, sha: "9fceb02d0ae598e95dc970b74767f19372d61af8", created_at: T0, creator: "github-actions[bot]", status: "success", run_url: "https://github.com/barlito/carapp/actions/runs/902" }]);
     assert.match(stub.seen[0]!.path, /^\/repos\/barlito\/carapp\/deployments\?environment=production&per_page=\d+$/);
     assert.equal(stub.seen[0]!.headers.authorization, `Bearer ${GH_TOKEN}`);
   } finally {
@@ -186,6 +186,48 @@ test("a missing repository is remembered: the second lookup costs no request", a
     for (let i = 0; i < 3; i++) await assert.rejects(client.recentDeployments("ghost", since, { budget }), (e) => e instanceof ToolError && e.code === "not_found");
     assert.equal(stub.seen.length, 1);
     assert.equal(budget.remaining, 4);
+  } finally {
+    await stub.close();
+  }
+});
+
+const branchRoutes = (refs: Array<[number, string, string]>) => ({
+  "/repos/barlito/observability-stack/deployments": { body: refs.map(([id, ref, at]) => apiDeployment(id, ref, at)) },
+  ...Object.fromEntries(refs.map(([id, , at]) => [`/repos/barlito/observability-stack/deployments/${id}`, { body: apiDeployment(id, refs.find((r) => r[0] === id)![1], at) }])),
+  ...Object.fromEntries(refs.map(([id, , at]) => [`/repos/barlito/observability-stack/deployments/${id}/statuses`, { body: [apiStatus("success", id, at)] }])),
+});
+
+test("a repo that only deploys from a branch never has rollbacks, and the decision uses the whole list, not the window", async () => {
+  const stub = await startGitHubStub({
+    ...branchRoutes([[3, "master", T0], [2, "master", "2026-05-30T10:00:00Z"]]),
+    "/repos/barlito/carapp/deployments": { body: [apiDeployment(7, "main", T0), apiDeployment(6, "v1.4.2", "2026-04-01T10:00:00Z")] },
+    "/repos/barlito/carapp/deployments/7/statuses": { body: [apiStatus("success", 7, T0)] },
+  });
+  try {
+    const client = new GitHubClient(GH_TOKEN, { baseUrl: stub.url });
+    const branchOnly = await client.recentDeployments("observability-stack", since);
+    assert.deepEqual(branchOnly.map((d) => [d.id, d.ref, d.rollback]), [[3, "master", false]]);
+    const mixed = await client.recentDeployments("carapp", since);
+    assert.deepEqual(mixed.map((d) => [d.id, d.ref, d.rollback]), [[7, "main", true]]);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("deployment() applies the same rule from the repo list", async () => {
+  const stub = await startGitHubStub({
+    ...branchRoutes([[3, "master", T0]]),
+    "/repos/barlito/carapp/deployments": { body: [apiDeployment(7, "main", T0), apiDeployment(6, "v1.4.2", "2026-04-01T10:00:00Z")] },
+    "/repos/barlito/carapp/deployments/7": { body: apiDeployment(7, "main", T0) },
+    "/repos/barlito/carapp/deployments/7/statuses": { body: [apiStatus("success", 7, T0)] },
+    "/repos/barlito/carapp/deployments/6": { body: apiDeployment(6, "v1.4.2", "2026-04-01T10:00:00Z") },
+    "/repos/barlito/carapp/deployments/6/statuses": { body: [apiStatus("inactive", 6, T0)] },
+  });
+  try {
+    const client = new GitHubClient(GH_TOKEN, { baseUrl: stub.url });
+    assert.equal((await client.deployment("observability-stack", 3)).rollback, false);
+    assert.equal((await client.deployment("carapp", 7)).rollback, true);
+    assert.equal((await client.deployment("carapp", 6)).rollback, false);
   } finally {
     await stub.close();
   }

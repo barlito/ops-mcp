@@ -10,7 +10,6 @@
     "Labels": {
       "com.docker.stack.image": "ghcr.io/barlito/shop:1.4.2",
       "com.docker.stack.namespace": "shop",
-      "fr.barlito.repo": "barlito/shop",
       "traefik.enable": "true",
       "traefik.http.routers.shop.rule": "Host(`shop.barlito.fr`) || Host(`www.shop.barlito.fr`) && Headers(`X-Token`, `fake-rule-secret`)",
       "traefik.http.routers.shop.middlewares": "shop-auth",

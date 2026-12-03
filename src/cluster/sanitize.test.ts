@@ -49,10 +49,10 @@ test("service detail maps the spec to explicit fields", () => {
   assert.deepEqual(d.args, ["--port=8080", "--password=[REDACTED]", "--token", "[REDACTED]"]);
 });
 
-test("labels are whitelisted: com.docker.* and fr.barlito.* only", () => {
+test("labels are whitelisted: com.docker.* only", () => {
   assert.deepEqual(
-    filterLabels({ "com.docker.stack.namespace": "shop", "fr.barlito.repo": "barlito/shop", "traefik.enable": "true", "traefik.http.middlewares.a.basicauth.users": "admin:$apr1$x", "my.com.docker.x": "no" }),
-    { "com.docker.stack.namespace": "shop", "fr.barlito.repo": "barlito/shop" },
+    filterLabels({ "com.docker.stack.namespace": "shop", "fr.barlito.dsn": "postgres://u:p@h/d", "traefik.enable": "true", "traefik.http.middlewares.a.basicauth.users": "admin:$apr1$x", "my.com.docker.x": "no" }),
+    { "com.docker.stack.namespace": "shop" },
   );
 });
 
@@ -130,7 +130,7 @@ test("emitted text fields are bounded", () => {
   const long = "e".repeat(5_000);
   const task = sanitizeTask({ ID: "t", ServiceID: "s", Status: { State: "failed", Err: long } }, new Map(), new Map());
   assert.equal(task.error?.length, 300);
-  const labels = filterLabels(Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`fr.barlito.l${i}`, long])));
+  const labels = filterLabels(Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`com.docker.l${i}`, long])));
   assert.equal(Object.keys(labels).length, 15);
   assert.ok(Object.values(labels).every((v) => v.length <= 120));
 });

@@ -25,7 +25,7 @@ const RegistrySchema = z
   .strictObject({
     tenants: z.array(TenantSchema).min(1),
     servers: z.array(ServerSchema).min(1),
-    // Stack name -> compose project, for stacks whose fr.barlito.repo label does not match.
+    // Stack name -> GitHub repository, for stacks not named like their repository.
     stack_projects: z.record(z.string().min(1), z.string().min(1)).default({}),
   })
   .superRefine((r, ctx) => {

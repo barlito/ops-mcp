@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { groupStacks, imageLabel, isDegraded, timeOf } from "../cluster/swarm";
-import { REPO_LABEL } from "../cluster/types";
 import { defineTool, envelopeSchema, resolveServers, scopeShape } from "./contract";
 import { failureNote, fanOut } from "./fanOut";
 
@@ -31,7 +30,7 @@ export const opsListStacks = defineTool({
         return {
           server: server.slug,
           stack: stack.name,
-          project: stack.services.find((s) => s.labels[REPO_LABEL])?.labels[REPO_LABEL] ?? (Object.hasOwn(ctx.registry.stack_projects, stack.name) ? ctx.registry.stack_projects[stack.name] : undefined) ?? null,
+          project: (Object.hasOwn(ctx.registry.stack_projects, stack.name) ? ctx.registry.stack_projects[stack.name] : undefined) ?? null,
           services: stack.services.length,
           state: degraded.length === 0 ? ("running" as const) : ("degraded" as const),
           degraded,

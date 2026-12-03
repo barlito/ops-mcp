@@ -72,6 +72,7 @@ export async function startGitHubStub(routes: Record<string, Reply | ((seen: See
 
 export const ghDeployment = (over: Partial<GhDeployment> & { id: number }): GhDeployment => ({
   ref: "v1.4.3",
+  rollback: over.ref !== undefined && !/^v\d/.test(over.ref),
   sha: "9fceb02d0ae598e95dc970b74767f19372d61af8",
   created_at: "2026-06-01T11:40:00Z",
   creator: "github-actions[bot]",

@@ -138,7 +138,8 @@ test("redaction stays linear on 64 KB adversarial inputs", () => {
     return performance.now() - t;
   });
   const ms = Math.min(...runs);
-  assert.ok(ms < 50, `took ${ms.toFixed(0)} ms`);
+  // ~20 ms when linear, seconds when quadratic: the margin absorbs slow CI runners.
+  assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
 });
 
 test("redactAll and redactSecrets satisfy the shared redaction table", () => {

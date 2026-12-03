@@ -10,7 +10,6 @@
       "Name": "shop_web",
       "Labels": {
         "com.docker.stack.namespace": "shop",
-        "fr.barlito.repo": "barlito/shop",
         "traefik.http.middlewares.shop-auth.basicauth.users": "admin:$apr1$fakesalt$fakehash"
       },
       "TaskTemplate": {
@@ -44,8 +43,7 @@
     "Spec": {
       "Name": "shop_worker",
       "Labels": {
-        "com.docker.stack.namespace": "shop",
-        "fr.barlito.repo": "barlito/shop"
+        "com.docker.stack.namespace": "shop"
       },
       "TaskTemplate": {
         "ContainerSpec": {

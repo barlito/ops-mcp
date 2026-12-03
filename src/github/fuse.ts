@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { REPO_LABEL } from "../cluster/types";
 import type { Registry } from "../registry";
 import { type GhDeployment, isRepoName, isTagRef } from "./GitHubClient";
 
@@ -29,11 +28,8 @@ export interface SwarmFacts {
   tags: string[];
 }
 
-// Repo of a service: its fr.barlito.repo label, else the registry's stack_projects entry, else (one service,
-// one repo) the stack name, flagged as a guess.
-export function resolveRepoRef(service: { labels: Record<string, string>; stack?: string }, registry: Registry): { repo: string; guess: boolean } | undefined {
-  const fromLabel = service.labels[REPO_LABEL];
-  if (fromLabel) return { repo: fromLabel, guess: false };
+// Repo of a service: the registry's stack_projects entry, else (one stack, one repo) the stack name, flagged as a guess.
+export function resolveRepoRef(service: { stack?: string }, registry: Registry): { repo: string; guess: boolean } | undefined {
   if (service.stack === undefined) return undefined;
   if (Object.hasOwn(registry.stack_projects, service.stack)) return { repo: registry.stack_projects[service.stack]!, guess: false };
   return isRepoName(service.stack) ? { repo: service.stack, guess: true } : undefined;

@@ -1,7 +1,6 @@
 import { z } from "zod";
 
 export const STACK_LABEL = "com.docker.stack.namespace";
-export const REPO_LABEL = "fr.barlito.repo";
 
 export const ImageRefSchema = z.object({ name: z.string(), tag: z.string().optional(), digest: z.string().optional() });
 export type ImageRef = z.infer<typeof ImageRefSchema>;

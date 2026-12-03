@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import type { ServiceSummary } from "../cluster/types";
 import { GitHubClient, type GhDeployment, type GitHubApi } from "../github/GitHubClient";
 import { apiDeployment, apiStatus, ghDeployment, GH_TOKEN, startGitHubStub } from "../test-support/github";
+import { testRegistry } from "../test-support/fixtures";
 import { connect, stubSource, textOf } from "../test-support/mcp";
 import { ToolError } from "./contract";
 import { opsRecentDeploys } from "./opsRecentDeploys";
 
-const service = (name: string, repo: string | undefined, tag: string, updated: string, stack = name.split("_")[0]!): ServiceSummary => ({
+const service = (name: string, tag: string, updated: string, stack = name.split("_")[0]!): ServiceSummary => ({
   id: name,
   name,
   stack,
@@ -15,17 +16,19 @@ const service = (name: string, repo: string | undefined, tag: string, updated: s
   desired: 1,
   running: 1,
   image: { name: `barlito/${stack}`, tag },
-  labels: repo ? { "fr.barlito.repo": repo } : {},
+  labels: {},
   created_at: "2026-05-01T00:00:00.000Z",
   updated_at: updated,
 });
 
 const services = [
-  service("carapp_php", "barlito/carapp", "v1.4.3", "2026-06-01T11:45:00.000Z"),
-  service("carapp_worker", "barlito/carapp", "v1.4.3", "2026-06-01T11:46:00.000Z"),
-  service("shop_web", "barlito/shop", "v2.0.1", "2026-06-01T11:30:00.000Z"),
-  service("obs_alloy", undefined, "v1.0.0", "2026-06-01T11:20:00.000Z"),
+  service("carapp_php", "v1.4.3", "2026-06-01T11:45:00.000Z"),
+  service("carapp_worker", "v1.4.3", "2026-06-01T11:46:00.000Z"),
+  service("shop_web", "v2.0.1", "2026-06-01T11:30:00.000Z"),
+  service("obs_alloy", "v1.0.0", "2026-06-01T11:20:00.000Z"),
 ];
+
+const mapped = { ...testRegistry(), stack_projects: { obs: "observability-stack", carapp: "barlito/carapp", shop: "barlito/shop" } };
 
 const cluster = () =>
   stubSource({
@@ -53,7 +56,7 @@ const github: GitHubApi = {
 
 type Item = Record<string, any>;
 const run = async (gh: GitHubApi | undefined, args: Record<string, unknown> = {}) => {
-  const { call } = await connect([opsRecentDeploys], { cluster, github: gh });
+  const { call } = await connect([opsRecentDeploys], { cluster, github: gh, registry: mapped });
   const r = await call("ops_recent_deploys", { server: "ovh-prod-1", ...args });
   assert.ok(!r.isError, JSON.stringify(r.content));
   return r;
@@ -101,11 +104,11 @@ test("github_only items never evict Swarm updates from the limit", async () => {
 test("repositories are queried for services that resolve to one (stack name as a last resort), and the budget and repo cap are reported", async () => {
   const calls: string[] = [];
   const spy: GitHubApi = { ...github, recentDeployments: async (repo) => (calls.push(repo), []) };
-  const { call } = await connect([opsRecentDeploys], { cluster: () => stubSource({ listServices: async () => [service("x_web", undefined, "v1", "2026-06-01T11:30:00.000Z", "x")], serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:30:00.000Z", image: { name: "x", tag: "v1" } }) }), github: spy });
+  const { call } = await connect([opsRecentDeploys], { cluster: () => stubSource({ listServices: async () => [service("x_web", "v1", "2026-06-01T11:30:00.000Z", "x")], serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:30:00.000Z", image: { name: "x", tag: "v1" } }) }), github: spy });
   await call("ops_recent_deploys", { server: "ovh-prod-1" });
   assert.deepEqual(calls, ["x"]);
 
-  const many = Array.from({ length: 25 }, (_, i) => service(`s${i}_web`, `barlito/s${i}`, "v1", "2026-06-01T11:30:00.000Z", `s${i}`));
+  const many = Array.from({ length: 25 }, (_, i) => service(`s${i}_web`, "v1", "2026-06-01T11:30:00.000Z", `s${i}`));
   calls.length = 0;
   const wide = await connect([opsRecentDeploys], { cluster: () => stubSource({ listServices: async () => many, serviceUpdateHistory: async (id) => ({ service: id, created_at: "", updated_at: "2026-06-01T11:30:00.000Z", image: { name: "x", tag: "v1" } }) }), github: spy });
   const r = await wide.call("ops_recent_deploys", { server: "ovh-prod-1" });
@@ -169,10 +172,10 @@ test("a repository guessed from the stack name is flagged, and its 404 is silent
     ...github,
     recentDeployments: async (repo, w, o) => {
       if (repo === "shop") throw new ToolError("not_found", "GitHub repository or deployment not found, or not visible to the token.");
-      return github.recentDeployments(repo, w, o);
+      return github.recentDeployments(repo === "carapp" ? "barlito/carapp" : repo, w, o);
     },
   };
-  const unlabelled = [service("shop_web", undefined, "v2.0.1", "2026-06-01T11:30:00.000Z"), service("carapp_php", "barlito/carapp", "v1.4.3", "2026-06-01T11:45:00.000Z"), service("api_web", undefined, "v1.4.3", "2026-06-01T11:46:00.000Z")];
+  const unlabelled = [service("shop_web", "v2.0.1", "2026-06-01T11:30:00.000Z"), service("carapp_php", "v1.4.3", "2026-06-01T11:45:00.000Z"), service("api_web", "v1.4.3", "2026-06-01T11:46:00.000Z")];
   const { call } = await connect([opsRecentDeploys], {
     cluster: () => stubSource({ listServices: async () => unlabelled, serviceUpdateHistory: async (id) => { const s = unlabelled.find((x) => x.id === id)!; return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, image: s.image }; } }),
     github: guessing,
@@ -180,13 +183,13 @@ test("a repository guessed from the stack name is flagged, and its 404 is silent
   const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
   assert.doesNotMatch(r.structuredContent?.summary as string, /unavailable|not_found/);
   const items = r.structuredContent?.items as Item[];
-  assert.equal(items.find((i) => i.service === "carapp_php")?.repo_guess, undefined);
+  assert.equal(items.find((i) => i.service === "carapp_php")?.repo_guess, true);
   assert.equal(items.find((i) => i.service === "carapp_php")?.github?.deployment_id, 10);
   assert.ok(items.find((i) => i.service === "shop_web")?.github === undefined);
 });
 
 test("a deployment matched through a guessed repository carries repo_guess", async () => {
-  const guessed = [service("carapp_php", undefined, "v1.4.3", "2026-06-01T11:45:00.000Z")];
+  const guessed = [service("carapp_php", "v1.4.3", "2026-06-01T11:45:00.000Z")];
   const { call } = await connect([opsRecentDeploys], {
     cluster: () => stubSource({ listServices: async () => guessed, serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: "2026-06-01T11:45:00.000Z", image: guessed[0]!.image }) }),
     github: { ...github, recentDeployments: async (repo) => deployments[repo === "carapp" ? "barlito/carapp" : repo] ?? [] },
@@ -197,7 +200,7 @@ test("a deployment matched through a guessed repository carries repo_guess", asy
 });
 
 test("deployments of a stack without an image build (branch ref) are deploys, not rollbacks", async () => {
-  const obs = [service("obs_alloy", undefined, "v1.4.0", "2026-06-01T11:45:00.000Z", "obs")];
+  const obs = [service("obs_alloy", "v1.4.0", "2026-06-01T11:45:00.000Z", "obs")];
   const { call } = await connect([opsRecentDeploys], {
     cluster: () => stubSource({ listServices: async () => obs, serviceUpdateHistory: async () => ({ service: "obs_alloy", stack: "obs", created_at: "", updated_at: "2026-06-01T11:45:00.000Z", image: obs[0]!.image }) }),
     github: { ...github, recentDeployments: async () => [ghDeployment({ id: 30, ref: "master", rollback: false, created_at: "2026-06-01T11:40:00Z" })] },

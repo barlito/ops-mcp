@@ -10,6 +10,10 @@ servers:
       type: local
       url: tcp://dockerproxy-ops:2375
 
-# Stacks whose compose project differs from the fr.barlito.repo label.
+# Stacks not named like their GitHub repository (otherwise the stack name is tried).
 stack_projects:
   obs: observability-stack
+  youl_coin: youl-coin-api
+  doghelp: dog-help-scheduler
+  ytcg: youl-tcg
+  traefik: traefik-base

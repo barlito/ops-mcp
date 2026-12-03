@@ -39,7 +39,7 @@ The MCP route has no Authelia on purpose (claude.ai cannot pass it): it is prote
 ## First deploy checklist
 
 - [ ] The observability stack with phase 0 (observability-stack#6) is deployed: ops-mcp joins its external network `obs_query`, otherwise the first `deploy.prod` fails with "network obs_query not found".
-- [ ] Each app service to be tracked carries the label `fr.barlito.repo` (or has a `stack_projects` registry entry), used by phase 6.
+- [ ] Each tracked stack is named like its GitHub repository, or has a `stack_projects` registry entry, used by phase 6.
 - [ ] GitHub secrets and variables above are set; Docker Hub repo `barlito/ops-mcp` exists.
 - [ ] DNS records and the Authelia access rule exist.
 - [ ] Create the release, then `gh workflow run deploy.yaml --ref vX.Y.Z -f re-deploy=true`.

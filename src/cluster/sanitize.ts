@@ -77,7 +77,7 @@ const MAX_ARGS = 20;
 const MAX_LIST = 10;
 const SHORT_ID = 12;
 const SHORT_DIGEST = "sha256:".length + 12;
-const ALLOWED_LABEL_PREFIXES = ["com.docker.", "fr.barlito."];
+const ALLOWED_LABEL_PREFIXES = ["com.docker."];
 const ROUTER_RULE = /^traefik\.(?:http|tcp)\.routers\.(.+)\.rule$/;
 
 // Truncates first: the output is bounded and the regexes never see more than `max` chars.

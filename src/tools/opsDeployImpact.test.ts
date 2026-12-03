@@ -188,3 +188,11 @@ test("a sample capped at 5000 lines is flagged and a window under one minute is 
   assert.match(metrics(r).get("error_logs")!.note, /sampled from the newest 5000 lines/);
   assert.match(textOf(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS, window: "0m" })), /^Error \[invalid_window\]/);
 });
+
+test("a deploy_id of a branch deployment is labelled with the running image tag", async () => {
+  const github = { recentDeployments: async () => [], deployment: async () => ghDeployment({ id: 5, ref: "master", rollback: false, created_at: "2026-06-01T11:29:00Z" }) };
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER, ts + 60_000), prom: fullProm(), github });
+  const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 5 });
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3 /);
+  assert.doesNotMatch(r.structuredContent?.summary as string, /rolled back/);
+});

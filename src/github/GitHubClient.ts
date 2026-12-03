@@ -16,6 +16,9 @@ const QUEUE_POLL_MS = 25;
 const REPO_PART = /^[A-Za-z0-9_.-]{1,100}$/;
 const MISSING_MS = 10 * 60_000;
 
+// swarm-deploy runs with --ref vX.Y.Z.
+export const isTagRef = (ref: string): boolean => /^v\d/.test(ref);
+
 export const isRepoName = (name: string): boolean => REPO_PART.test(name) && name !== "." && name !== "..";
 const RUN_URL = /^https:\/\/github\.com\//;
 
@@ -25,6 +28,8 @@ export interface GhDeployment {
   sha: string;
   created_at: string;
   creator?: string;
+  // A non-tag ref of a repo that also deploys tags: a swarm-rollback run. Branch-only repos always deploy from the branch.
+  rollback: boolean;
   // Latest status state: success, failure, error, inactive, in_progress, queued, pending.
   status: string;
   run_url?: string;
@@ -92,8 +97,10 @@ export class GitHubClient implements GitHubApi {
     const base = this.repoPath(repo);
     const list = z.array(DeploymentSchema).safeParse(await this.get(`${base}/deployments?environment=production&per_page=${LIST_SIZE}`, opts));
     if (!list.success) throw unexpected();
+    // Decided on the whole fetched list, not on the window.
+    const tagged = list.data.some((d) => isTagRef(d.ref));
     const inWindow = list.data.filter((d) => Date.parse(d.created_at) >= window.from.getTime() && Date.parse(d.created_at) <= window.to.getTime());
-    return Promise.all(inWindow.slice(0, MAX_STATUS_LOOKUPS).map((d) => this.withStatus(base, d, opts).catch((err: unknown) => this.unknownStatus(d, err))));
+    return Promise.all(inWindow.slice(0, MAX_STATUS_LOOKUPS).map((d) => this.withStatus(base, d, tagged, opts).catch((err: unknown) => this.unknownStatus(d, tagged, err))));
   }
 
   async deployment(repo: string, id: number, opts?: GhCallOptions): Promise<GhDeployment> {
@@ -101,25 +108,37 @@ export class GitHubClient implements GitHubApi {
     const parsed = DeploymentSchema.safeParse(await this.get(`${base}/deployments/${id}`, opts));
     if (!parsed.success) throw unexpected();
     if (parsed.data.environment !== "production") throw new ToolError("not_found", "That GitHub deployment is not a production deployment.");
-    return this.withStatus(base, parsed.data, opts).catch((err: unknown) => this.unknownStatus(parsed.data, err));
+    const tagged = isTagRef(parsed.data.ref) || (await this.repoDeploysTags(base, opts));
+    return this.withStatus(base, parsed.data, tagged, opts).catch((err: unknown) => this.unknownStatus(parsed.data, tagged, err));
+  }
+
+  // The list is the one recentDeployments reads, so it is usually cached.
+  private async repoDeploysTags(base: string, opts?: GhCallOptions): Promise<boolean> {
+    try {
+      const list = z.array(DeploymentSchema).safeParse(await this.get(`${base}/deployments?environment=production&per_page=${LIST_SIZE}`, opts));
+      return list.success && list.data.some((d) => isTagRef(d.ref));
+    } catch (err) {
+      if (err instanceof ToolError && err.code === "cancelled") throw err;
+      return false;
+    }
   }
 
   // A status that cannot be read keeps the deployment, with status "unknown"; a cancelled call still aborts.
-  private unknownStatus(d: z.infer<typeof DeploymentSchema>, err: unknown): GhDeployment {
+  private unknownStatus(d: z.infer<typeof DeploymentSchema>, tagged: boolean, err: unknown): GhDeployment {
     if (err instanceof ToolError && err.code === "cancelled") throw err;
-    return { ...this.toDeployment(d), status: "unknown" };
+    return { ...this.toDeployment(d, tagged), status: "unknown" };
   }
 
-  private toDeployment(d: z.infer<typeof DeploymentSchema>): GhDeployment {
-    return { id: d.id, ref: redactAll(d.ref), sha: d.sha, created_at: d.created_at, ...(d.creator ? { creator: redactAll(d.creator.login) } : {}), status: "pending" };
+  private toDeployment(d: z.infer<typeof DeploymentSchema>, tagged: boolean): GhDeployment {
+    return { id: d.id, ref: redactAll(d.ref), rollback: tagged && !isTagRef(d.ref), sha: d.sha, created_at: d.created_at, ...(d.creator ? { creator: redactAll(d.creator.login) } : {}), status: "pending" };
   }
 
-  private async withStatus(base: string, d: z.infer<typeof DeploymentSchema>, opts?: GhCallOptions): Promise<GhDeployment> {
+  private async withStatus(base: string, d: z.infer<typeof DeploymentSchema>, tagged: boolean, opts?: GhCallOptions): Promise<GhDeployment> {
     const statuses = z.array(StatusSchema).safeParse(await this.get(`${base}/deployments/${d.id}/statuses?per_page=1`, opts));
     if (!statuses.success) throw unexpected();
     const latest = statuses.data[0];
     const url = [latest?.log_url, latest?.target_url].find((u): u is string => typeof u === "string" && RUN_URL.test(u));
-    return { ...this.toDeployment(d), status: redactAll(latest?.state ?? "pending"), ...(url ? { run_url: url } : {}) };
+    return { ...this.toDeployment(d, tagged), status: redactAll(latest?.state ?? "pending"), ...(url ? { run_url: url } : {}) };
   }
 
   private repoPath(repo: string): string {

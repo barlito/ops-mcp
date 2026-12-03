@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { REPO_LABEL } from "../cluster/types";
 import type { Registry } from "../registry";
-import { type GhDeployment, isRepoName } from "./GitHubClient";
+import { type GhDeployment, isRepoName, isTagRef } from "./GitHubClient";
 
 // A deployment is created before its rollout reaches Swarm, never long after.
 const BEFORE_UPDATE_MS = 30 * 60_000;
@@ -11,6 +11,8 @@ export const DeployLinkSchema = z.object({
   deployment_id: z.number(),
   kind: z.enum(["deploy", "rollback"]),
   tag: z.string().optional(),
+  // Set for deployments from a branch (swarm-rollback, or stacks without an image build).
+  ref: z.string().optional(),
   sha: z.string(),
   status: z.string(),
   run_url: z.string().optional(),
@@ -19,8 +21,6 @@ export const DeployLinkSchema = z.object({
 });
 export type DeployLink = z.infer<typeof DeployLinkSchema>;
 
-// swarm-deploy runs with --ref vX.Y.Z; swarm-rollback runs on the default branch.
-export const isTagRef = (ref: string): boolean => /^v\d/.test(ref);
 export const bareTag = (tag: string): string => tag.replace(/^v/, "");
 
 export interface SwarmFacts {
@@ -60,12 +60,13 @@ export function matchDeployment(facts: SwarmFacts, deployments: GhDeployment[]):
 }
 
 export function linkOf(d: GhDeployment, swarmTag?: string): DeployLink {
-  const rollback = !isTagRef(d.ref);
-  const tag = rollback ? swarmTag : d.ref;
+  const branch = !isTagRef(d.ref);
+  const tag = branch ? swarmTag : d.ref;
   return {
     deployment_id: d.id,
-    kind: rollback ? "rollback" : "deploy",
+    kind: d.rollback ? "rollback" : "deploy",
     ...(tag ? { tag } : {}),
+    ...(branch ? { ref: d.ref } : {}),
     sha: d.sha.slice(0, 7),
     status: d.status,
     ...(d.run_url ? { run_url: d.run_url } : {}),

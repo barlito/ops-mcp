@@ -40,8 +40,14 @@ test("a swarm-rollback deployment (ref is the default branch) matches by time an
   const rollback = ghDeployment({ id: 9, ref: "main", created_at: "2026-06-01T11:40:00Z", creator: "github-actions" });
   const facts = { at: at("2026-06-01T11:43:00Z"), tags: ["v1.4.2"] };
   const d = matchDeployment(facts, [rollback])!;
-  assert.deepEqual(linkOf(d, "v1.4.2"), { deployment_id: 9, kind: "rollback", tag: "v1.4.2", sha: "9fceb02", status: "success", run_url: "https://github.com/barlito/carapp/actions/runs/9", creator: "github-actions", created_at: "2026-06-01T11:40:00Z" });
+  assert.deepEqual(linkOf(d, "v1.4.2"), { deployment_id: 9, kind: "rollback", tag: "v1.4.2", ref: "main", sha: "9fceb02", status: "success", run_url: "https://github.com/barlito/carapp/actions/runs/9", creator: "github-actions", created_at: "2026-06-01T11:40:00Z" });
   assert.equal(matchDeployment({ at: at("2026-06-01T13:00:00Z"), tags: ["v1.4.2"] }, [rollback]), undefined);
+  assert.equal(linkOf(d).tag, undefined);
+});
+
+test("a deployment from a branch in a repo without tags is a plain deploy that exposes its ref", () => {
+  const d = ghDeployment({ id: 4, ref: "master", rollback: false });
+  assert.deepEqual(linkOf(d, "v1.4.0"), { deployment_id: 4, kind: "deploy", tag: "v1.4.0", ref: "master", sha: "9fceb02", status: "success", run_url: "https://github.com/barlito/carapp/actions/runs/4", creator: "github-actions[bot]", created_at: "2026-06-01T11:40:00Z" });
   assert.equal(linkOf(d).tag, undefined);
 });
 

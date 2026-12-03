@@ -81,7 +81,7 @@ test("attaches the GitHub deployment with the same tag; Swarm updates come first
   });
   const only = items[4]!;
   assert.deepEqual([only.github.tag, only.github.status, only.image, only.stack], ["v1.4.4", "failure", undefined, "carapp"]);
-  assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items[2]!.github, tag: "v2.0.1", creator: "github-actions", sha: "9fceb02", kind: "rollback" });
+  assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items[2]!.github, tag: "v2.0.1", ref: "main", creator: "github-actions", sha: "9fceb02", kind: "rollback" });
   assert.equal(r.structuredContent?.summary, "4 service updates in the window, 1 GitHub deployment without a matching Swarm update (1 failed)");
   assert.match(textOf(r), /barlito\/carapp \(no matching current Swarm update\)/);
 });
@@ -194,4 +194,16 @@ test("a deployment matched through a guessed repository carries repo_guess", asy
   const items = (await call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[];
   assert.deepEqual([items[0]!.github.deployment_id, items[0]!.repo_guess], [10, true]);
   assert.deepEqual([items[1]!.github_only, items[1]!.repo_guess], [true, true]);
+});
+
+test("deployments of a stack without an image build (branch ref) are deploys, not rollbacks", async () => {
+  const obs = [service("obs_alloy", undefined, "v1.4.0", "2026-06-01T11:45:00.000Z", "obs")];
+  const { call } = await connect([opsRecentDeploys], {
+    cluster: () => stubSource({ listServices: async () => obs, serviceUpdateHistory: async () => ({ service: "obs_alloy", stack: "obs", created_at: "", updated_at: "2026-06-01T11:45:00.000Z", image: obs[0]!.image }) }),
+    github: { ...github, recentDeployments: async () => [ghDeployment({ id: 30, ref: "master", rollback: false, created_at: "2026-06-01T11:40:00Z" })] },
+  });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const g = (r.structuredContent?.items as Item[])[0]!.github;
+  assert.deepEqual([g.kind, g.ref, g.tag], ["deploy", "master", "v1.4.0"]);
+  assert.match(textOf(r), /\[github #30 deploy v1\.4\.0 /);
 });

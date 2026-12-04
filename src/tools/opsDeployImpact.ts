@@ -193,7 +193,7 @@ export const opsDeployImpact = defineTool({
     const rolloutInAfter = swarmAt >= instant && swarmAt < after.to.getTime();
     const taskCount = (w: TimeWindow): Reading => ({ value: tasks.note ? null : tasks.list.filter((t) => inside(t.at, w)).length });
     const latestError = tasks.list.filter((t) => inside(t.at, after) && t.error).sort((a, b) => b.at - a.at)[0]?.error;
-    const sampled = "groups" in patterns && patterns.groups.some((gs) => gs.reduce((n, g) => n + g.count, 0) >= SAMPLE_LINES);
+    const sampled = "groups" in patterns && patterns.groups.some((gs) => gs.capped);
     const patternNote = "error" in patterns ? `new error patterns unavailable: ${patterns.error}` : sampled ? `error patterns sampled from the newest ${SAMPLE_LINES} lines` : "groups" in patterns && patterns.groups.some((g) => g.skipped > 0) ? "error patterns sampled (time budget)" : undefined;
 
     const metrics: Metric[] = [

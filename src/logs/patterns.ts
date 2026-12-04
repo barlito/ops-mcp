@@ -1,8 +1,8 @@
 import type { TimeWindow } from "../tools/contract";
-import { fetchEntries, PAGE_LINES, sampleEntries, SAMPLE_LINES } from "./fetch";
+import { sampleEntries, SAMPLE_LINES } from "./fetch";
 import { type PatternGroup, type PatternGroups, groupPatterns, distinctDisplay } from "./fingerprint";
 import type { LokiApi } from "./LokiClient";
-import { LEVELS, type Level, levelFilter, levelsFrom, logQuery, type LogScope, selector } from "./selector";
+import { LEVELS, type Level, levelFilter, levelsFrom, logQuery, type LogScope, quote, selector } from "./selector";
 import { toNs } from "./time";
 
 export const DAY_MS = 86_400_000;
@@ -27,9 +27,11 @@ export interface PatternSample {
 
 const MAX_SERVICE_QUERIES = 4;
 const MIN_SHARE = 100;
+const escapeRe = (name: string): string => name.replace(/[^A-Za-z0-9_]/g, (c) => `\\${c}`);
 
-// Patterns of the newest lines. When the window holds more than the sample budget, the budget is shared among the
-// busiest services in proportion to their line counts (one request each), so a dominant service does not hide the others.
+// Patterns of the newest lines. When the window holds more than the sample budget, the budget is shared in proportion to
+// line counts among the busiest services (each paged up to its share) and one query for all the others, so a dominant
+// service does not hide the rest.
 export async function samplePatterns(loki: LokiApi, scope: LogScope, min: Level, window: TimeWindow, rows: Array<{ server: string; service: string; count: number }>): Promise<PatternSample> {
   const per = new Map<string, { server: string; service: string; count: number }>();
   for (const r of rows) {
@@ -42,15 +44,20 @@ export async function samplePatterns(loki: LokiApi, scope: LogScope, min: Level,
     const groups = await levelPatterns(loki, scope, min, window);
     return { groups, sampled: groups.reduce((n, g) => n + g.count, 0) + groups.skipped, total };
   }
-  const top = services.slice(0, MAX_SERVICE_QUERIES);
-  const covered = top.reduce((n, r) => n + r.count, 0);
-  const entries = await Promise.all(
-    top.map((r) => {
-      const share = Math.min(PAGE_LINES, Math.max(MIN_SHARE, Math.round((SAMPLE_LINES * r.count) / covered)));
-      const query = logQuery(selector({ ...scope, server: r.server, service: r.service }), levelFilter(levelsFrom(min)));
-      return fetchEntries(loki, { query, start: toNs(window.from), end: toNs(window.to), limit: share, direction: "backward" });
-    }),
-  );
-  const flat = entries.flat();
-  return { groups: groupPatterns(flat), sampled: flat.length, total };
+  // A line without service_name has no stream to select by name: it falls in the "others" query.
+  const named = services.filter((r) => r.service !== "?");
+  const top = named.slice(0, MAX_SERVICE_QUERIES);
+  const restCount = total - top.reduce((n, r) => n + r.count, 0);
+  const share = (count: number): number => Math.min(SAMPLE_LINES, Math.max(MIN_SHARE, Math.round((SAMPLE_LINES * count) / total)));
+  const base = levelFilter(levelsFrom(min));
+  const [start, end] = [toNs(window.from), toNs(window.to)];
+  const queries = top.map((r) => ({ query: logQuery(selector({ ...scope, server: r.server, service: r.service }), base), max: share(r.count) }));
+  if (restCount > 0) {
+    const others = top.map((r) => escapeRe(r.service)).join("|");
+    const sel = selector(scope);
+    queries.push({ query: logQuery(top.length ? `${sel.slice(0, -1)}, service_name!~${quote(others, "services")}}` : sel, base), max: share(restCount) });
+  }
+  const samples = await Promise.all(queries.map((q) => sampleEntries(loki, q.query, start, end, q.max)));
+  const flat = samples.flat();
+  return { groups: groupPatterns(Object.assign(flat, { truncated: samples.some((s) => s.truncated) })), sampled: flat.length, total };
 }

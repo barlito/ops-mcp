@@ -25,7 +25,7 @@ export const logsSection: OverviewSection<Part> = {
       servers.map(async (s): Promise<[string, Part]> => {
         try {
           const groups = await levelPatterns(loki, { server: s.slug }, "error", sampleWindow);
-          const sampled = groups.reduce((n, g) => n + g.count, 0) >= SAMPLE_LINES;
+          const sampled = groups.capped;
           return [s.slug, { patterns: topPatterns(groups, TOP).map((g) => ({ service: g.service, level: g.level, count: g.count, pattern: g.pattern })), ...(sampled ? { sampled: true } : {}) }];
         } catch (err) {
           if (!(err instanceof ToolError)) throw err;

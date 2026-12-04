@@ -153,7 +153,7 @@ test("logs overview section: top error patterns per server, errors degrade to a 
   const ctx = { ...deps, signal: new AbortController().signal, auth: { credentialId: "c", name: "n", kind: "token" as const, clientIp: "x" }, now: () => new Date(NOW) };
   const servers = testRegistry().servers;
   const parts = await logsSection.collect(ctx, servers, { from: new Date(NOW - HOUR), to: new Date(NOW) });
-  assert.deepEqual(parts.get("ovh-prod-1")!.patterns.map((p) => [p.service, p.count, p.pattern]), [["carapp_php", 6, "level=error db down after <n>s"]]);
+  assert.deepEqual(parts.get("ovh-prod-1")!.patterns.map((p) => [p.service, p.count, p.pattern]), [["carapp_php", 6, "level=error db down after <dur>"]]);
   assert.match(logsSection.summarize(parts), /ovh-prod-1: 1 error pattern, top carapp_php x6/);
 
   const broken = await logsSection.collect({ ...ctx, loki: new LokiClient({ url: "http://127.0.0.1:1" }) }, servers, { from: new Date(NOW - HOUR), to: new Date(NOW) });

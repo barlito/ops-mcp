@@ -103,12 +103,23 @@ test("ownsImage strips the registry and compares the owner", () => {
   assert.equal(ownsImage("postgres", "carapp"), false);
 });
 
-test("an image of the owner but not of the app is not the app's: only <owner>/<repo> and <owner>/<repo>-<suffix> are", () => {
-  assert.equal(ownsImage("ghcr.io/barlito/youl-tcg-php", "barlito/youl-tcg"), true);
-  assert.equal(ownsImage("barlito/youl-tcg", "barlito/youl-tcg"), true);
-  assert.equal(ownsImage("barlito/youl-tcgx", "barlito/youl-tcg"), false);
-  assert.equal(ownsImage("barlito/other-app", "barlito/youl-tcg"), false);
-  assert.equal(ownsImage("barlito/carapp-php", "carapp"), true);
+test("real production images: any image of the owner is the app's own, shared images never are", () => {
+  for (const [image, repo] of [
+    ["barlito/doghelp", "barlito/dog-help-scheduler"],
+    ["barlito/doghelp-worker", "barlito/dog-help-scheduler"],
+    ["barlito/youl-coin-worker", "barlito/youl-coin-api"],
+    ["ghcr.io/barlito/youls-analytics", "barlito/youls-analytics"],
+    ["barlito/carapp-worker", "carapp"],
+  ] as const) assert.equal(ownsImage(image, repo), true, image);
+  for (const image of ["postgres", "rabbitmq", "docker.io/library/adminer", "ghcr.io/other/carapp", "traefik"]) assert.equal(ownsImage(image, "barlito/carapp"), false, image);
+});
+
+test("each service of a stack links to the stack's tag deployment, the shared ones to nothing", () => {
+  const deploy = ghDeployment({ id: 1, ref: "v2.0.0", created_at: "2026-06-01T11:40:00Z" });
+  for (const [image, repo] of [["barlito/doghelp", "barlito/dog-help-scheduler"], ["barlito/doghelp-worker", "barlito/dog-help-scheduler"], ["barlito/youl-coin-worker", "barlito/youl-coin-api"], ["ghcr.io/barlito/youls-analytics", "barlito/youls-analytics"], ["barlito/carapp-worker", "barlito/carapp"]] as const) {
+    assert.equal(matchDeployment(facts("2026-06-01T11:41:00Z", [{ name: image, tag: "v2.0.0" }]), [deploy], repo)?.id, 1, image);
+  }
+  for (const image of ["postgres", "rabbitmq"]) assert.equal(matchDeployment(facts("2026-06-01T11:41:00Z", [{ name: image, tag: "v2.0.0" }]), [deploy], "barlito/carapp"), undefined, image);
 });
 
 test("a rollback needs a real update and gets the same 30 s tolerance as a branch deploy; refs without v are tags; an unknown ref never matches", () => {

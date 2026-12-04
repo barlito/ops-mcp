@@ -43,15 +43,12 @@ export function imagePath(name: string): string {
   return parts.length > 1 && /[.:]|^localhost$/.test(parts[0]!) ? parts.slice(1).join("/") : name;
 }
 
-// An image belongs to the deployed app when it is `<owner>/<repo>` or `<owner>/<repo>-<suffix>` (ghcr.io/barlito/carapp,
-// barlito/youl-tcg-php): postgres, rabbitmq, adminer and other owners' images are never a deployment of the app.
+// An image is the app's own when it lives under the GitHub owner (registry host ignored): the stack-to-repo resolution already
+// scopes the check to the right stack, and postgres, rabbitmq, adminer and other owners' images are never a deployment of the app.
 export function ownsImage(name: string, repo: string, defaultOwner = DEFAULT_OWNER): boolean {
   const owner = repo.includes("/") ? repo.slice(0, repo.indexOf("/")) : defaultOwner;
-  const app = repoName(repo).toLowerCase();
   const [imageOwner, image] = imagePath(name).split("/");
-  if (image === undefined || imageOwner!.toLowerCase() !== owner.toLowerCase()) return false;
-  const lower = image.toLowerCase();
-  return lower === app || lower.startsWith(`${app}-`);
+  return image !== undefined && imageOwner!.toLowerCase() === owner.toLowerCase();
 }
 
 export const repoName = (repo: string): string => repo.slice(repo.lastIndexOf("/") + 1);

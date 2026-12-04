@@ -426,3 +426,15 @@ test("a real update of the same version is shown as redeployed, same version", a
   assert.equal(item!.same_version, true);
   assert.match(textOf(r), /redeployed, same version/);
 });
+
+test("a slow build: a tag deployment created long before the rollout is not claimed absent when an unlinked update runs that tag; a previous_image tag still is", async () => {
+  const s = service("carapp_php", "v1.4.3", "2026-06-01T11:50:00.000Z");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: "2026-06-01T11:49:00.000Z", completed_at: s.updated_at }, image: s.image, previous_image: { ...s.image, tag: "v1.4.2" } }) });
+  const gh: GitHubApi = {
+    recentDeployments: async () => [ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T10:30:00Z" }), ghDeployment({ id: 9, ref: "v1.4.2", created_at: "2026-06-01T10:00:00Z" })],
+    deployment: async () => ghDeployment({ id: 1 }),
+  };
+  const r = await (await connect([opsRecentDeploys], { cluster: source, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" , since: "3h" });
+  const items = r.structuredContent?.items as Item[];
+  assert.deepEqual(items.filter((i) => i.github_only).map((i) => i.github.deployment_id), [9]);
+});

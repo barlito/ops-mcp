@@ -3,7 +3,7 @@ import { eq } from "../metrics/labels";
 import { rateRange } from "../metrics/serviceQueries";
 import { cpuPct, diskDaysUntilFull, diskUsedPct, ramPct } from "../metrics/nodeQueries";
 import type { PromSeries } from "../metrics/PromClient";
-import { coverageNote, coverageStart, peaksOf, sig, coveredWindow, formatMetric, freshness, scrapeSeconds, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds, NO_DATA } from "../metrics/series";
+import { coverageNote, coverageStart, fineStep, peaksOf, sig, coveredWindow, formatMetric, freshness, scrapeSeconds, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds, NO_DATA } from "../metrics/series";
 import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const inputSchema = z.object({
@@ -44,10 +44,11 @@ export const opsHostMetrics = defineTool({
     const partial = coverageNote(start, requested.from, step0);
 
     const withPeak = (i: MetricItem, top: number | undefined): MetricItem => (top !== undefined && i.max !== null && top > i.max ? { ...i, max: sig(top) } : i);
-    const perHost = async (metric: string, unit: string, promql: string, byMountpoint = false, peak = false): Promise<Item[]> => {
+    const perHost = async (metric: string, unit: string, build: string | ((range: string) => string), byMountpoint = false, peak = false): Promise<Item[]> => {
+      const promql = typeof build === "string" ? build : build(range);
       const series: PromSeries[] = await ctx.prom.queryRange(promql, window, step, { signal: ctx.signal });
       // A short peak is averaged away on the coarse grid of a long window: the max comes from a fine subquery.
-      const peaks = peak && series.length > 0 ? new Map((await peaksOf(ctx.prom, promql, window, ctx.signal)).map((p) => [`${p.labels.host_name}|${p.labels.mountpoint ?? ""}`, p.value])) : new Map<string, number>();
+      const peaks = peak && series.length > 0 ? new Map((await peaksOf(ctx.prom, typeof build === "string" ? promql : build(rateRange(fineStep(window), scrape)), window, ctx.signal)).map((p) => [`${p.labels.host_name}|${p.labels.mountpoint ?? ""}`, p.value])) : new Map<string, number>();
       if (series.length === 0) return [{ ...metricItem(metric, unit, undefined, partial ?? NO_DATA), host: args.host ?? null }];
       return series.map((s) => ({ ...withPeak(metricItem(metric, unit, s, NO_DATA, freshness(window.to, step)), peaks.get(`${s.labels.host_name}|${s.labels.mountpoint ?? ""}`)), host: s.labels.host_name ?? null, ...(byMountpoint ? { mountpoint: s.labels.mountpoint ?? "" } : {}) }));
     };
@@ -55,13 +56,13 @@ export const opsHostMetrics = defineTool({
     const lookback = `${Math.round(Math.min(MAX_WINDOW_MS / 1000, Math.max(span, 6 * 3600)))}s`;
     const [groups, fill] = await Promise.all([
       Promise.all([
-        perHost("cpu", "%", cpuPct(sel, range), false, true),
+        perHost("cpu", "%", (r) => cpuPct(sel, r), false, true),
         perHost("load1", "load", `max by (host_name) (node_load1{${sel}})`),
         perHost("load5", "load", `max by (host_name) (node_load5{${sel}})`),
         perHost("load15", "load", `max by (host_name) (node_load15{${sel}})`),
         perHost("ram", "%", `max by (host_name) (${ramPct(sel)})`),
         perHost("disk_used", "%", diskUsedPct(sel), true),
-        perHost("disk_io_util", "%", `100 * max by (host_name) (rate(node_disk_io_time_seconds_total{${sel},device!~"loop.*|ram.*"}[${range}]))`, false, true),
+        perHost("disk_io_util", "%", (r) => `100 * max by (host_name) (rate(node_disk_io_time_seconds_total{${sel},device!~"loop.*|ram.*"}[${r}]))`, false, true),
         perHost("disk_read", "B/s", `sum by (host_name) (rate(node_disk_read_bytes_total{${sel},device!~"loop.*|ram.*"}[${range}]))`),
         perHost("disk_write", "B/s", `sum by (host_name) (rate(node_disk_written_bytes_total{${sel},device!~"loop.*|ram.*"}[${range}]))`),
       ]),

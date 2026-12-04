@@ -75,6 +75,7 @@ test("the first sample is found precisely, not on the coarse grid, and a short p
   const end = 1780315200;
   const first = end - 7 * 3600 + 20;
   const asked: Array<[string, number]> = [];
+  const peakQueries: string[] = [];
   const { call } = await connect([opsHostMetrics], {
     now: () => new Date(end * 1000),
     prom: fakeProm({
@@ -84,7 +85,7 @@ test("the first sample is found precisely, not on the coarse grid, and a short p
         // The coarse grid (10 260 s) sees the series at its first grid point; the 60 s grid finds the real start.
         return step === 60 ? [{ labels: {}, points: [[first, 1]] as Array<[number, number]> }] : [{ labels: {}, points: [[first + 8000, 1]] as Array<[number, number]> }];
       },
-      query: async (q) => (q.startsWith("max_over_time((100 * (1 - avg") ? [{ labels: { host_name: "h1" }, value: 75 }] : []),
+      query: async (q) => (peakQueries.push(q), q.startsWith("max_over_time((100 * (1 - avg") ? [{ labels: { host_name: "h1" }, value: 75 }] : []),
     }),
   });
   const r = await call("ops_host_metrics", { server: "ovh-prod-1", since: "7d" });
@@ -92,4 +93,8 @@ test("the first sample is found precisely, not on the coarse grid, and a short p
   assert.ok(asked.some(([q, step]) => q.startsWith("count(") && step === 60));
   const cpu = (r.structuredContent?.items as Array<{ metric: string; max: number | null }>).find((i) => i.metric === "cpu")!;
   assert.equal(cpu.max, 75);
+  // The peak is a rate over a fine range (60 s), not over the 135 s of the coarse grid.
+  const peak = peakQueries.find((q) => q.startsWith("max_over_time((100 * (1 - avg"))!;
+  assert.match(peak, /\[60s\]\)\)\)\)\[\d+s:60s\]\)$/);
+  assert.ok(!peak.includes("[135s]"));
 });

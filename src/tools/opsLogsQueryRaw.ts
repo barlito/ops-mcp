@@ -71,7 +71,7 @@ export const opsLogsQueryRaw = defineTool({
     if (data.type !== "series") return { summary: "the query returned log lines, not metrics", items: [], window };
     // Loki aligns its steps: a point past `until` is dropped.
     const endSec = window.to.getTime() / 1000;
-    const bounded = data.series.map((s) => ({ ...s, points: s.points.filter(([t]) => t <= endSec) }));
+    const bounded = data.series.map((s) => ({ ...s, points: s.points.filter(([t]) => t <= endSec) })).filter((s) => s.points.length > 0);
     const ordered = sortSeries(bounded, (s) => s.labels, (s) => Number(s.points[s.points.length - 1]?.[1]));
     const items: Item[] = ordered.slice(0, MAX_SERIES).map((s) => ({ kind: "series", labels: metricLabels(s.labels), points: s.points.slice(-MAX_POINTS) }));
     return { summary: `${items.length}${bounded.length > items.length ? ` of ${bounded.length}` : ""} series, step ${step}s${note}`, items, truncated: bounded.length > MAX_SERIES, window };

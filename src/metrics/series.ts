@@ -144,7 +144,7 @@ export async function coverageStart(prom: PromApi, promql: string, window: TimeW
     const coarse = (await prom.queryRange(promql, window, step, { signal }))[0]?.points[0]?.[0];
     if (coarse === undefined) return { unknown: false };
     let first = coarse;
-    if (step > FINE_STEP_SECONDS) {
+    if (step > FINE_STEP_SECONDS && coarse * 1000 > window.from.getTime()) {
       const from = new Date(Math.max(window.from.getTime(), (coarse - step) * 1000));
       first = (await prom.queryRange(promql, { from, to: new Date(coarse * 1000) }, FINE_STEP_SECONDS, { signal }))[0]?.points[0]?.[0] ?? coarse;
     }
@@ -182,12 +182,18 @@ export async function scrapeSeconds(prom: PromApi, selector: string, at: Date, s
   }
 }
 
-// The highest value inside the window on a fine grid: the coarse step of a long window averages a short peak away.
+// Resolution of the peak subquery: fine enough for a short peak, bounded to 2000 points per window.
+export function fineStep(window: TimeWindow): number {
+  const span = Math.round((window.to.getTime() - window.from.getTime()) / 1000);
+  return Math.max(FINE_STEP_SECONDS, Math.ceil(span / 2000 / 15) * 15);
+}
+
+// The highest value inside the window on a fine grid: the coarse step of a long window averages a short peak away. For rate
+// metrics the caller builds `promql` with a range of the fine step, not the coarse one.
 export async function peaksOf(prom: PromApi, promql: string, window: TimeWindow, signal?: AbortSignal): Promise<PromSample[]> {
   const span = Math.round((window.to.getTime() - window.from.getTime()) / 1000);
-  const fine = Math.max(FINE_STEP_SECONDS, Math.ceil(span / 2000 / 15) * 15);
   try {
-    return await prom.query(`max_over_time((${promql})[${span}s:${fine}s])`, window.to, { signal });
+    return await prom.query(`max_over_time((${promql})[${span}s:${fineStep(window)}s])`, window.to, { signal });
   } catch (err) {
     if (err instanceof ToolError && err.code === "cancelled") throw err;
     return [];

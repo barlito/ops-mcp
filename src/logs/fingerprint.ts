@@ -26,7 +26,7 @@ const RULES: [RegExp, string | ((m: string, offset: number, whole: string) => st
   // Log lines embedding other log lines: stream selectors ({a="b", c="d"}, also with escaped quotes) are one placeholder.
   [/\{[A-Za-z_]\w*=~?\\?"[^{}]{0,1000}\}/g, "<selector>"],
   // A 404 scan: the URL (and its referer) never splits a pattern, whatever the quoting (plain, escaped, doubled by a logger).
-  [/No route found for\s+(?:\\*")*(?:[A-Za-z]+\s+)?[^\s"\\]{0,2000}(?:\\*")*/gi, (m) => `No route found for ${/^No route found for\s+(?:\\*")*([A-Za-z]+)\s/i.exec(m)?.[1]?.toUpperCase() ?? ""} <url>`],
+  [/No route found for\s+(?:\\*")+(?:[A-Z]+\s+)?[^\s"\\]{0,2000}(?:\\*")*/g, (m) => `No route found for ${/^No route found for\s+(?:\\*")+([A-Z]+)\s/.exec(m)?.[1] ?? ""} <url>`],
   [/\(from\s+(?:\\*")*[^\s"\\]{0,2000}(?:\\*")*\)/g, "(from <url>)"],
   // Long comma-separated lists (algorithms, hosts, ...), or space-separated algorithm-like names.
   [/(?:[\w@.+-]{2,40},\s*){5,}[\w@.+-]{2,40}/g, "<list>"],

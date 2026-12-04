@@ -273,7 +273,7 @@ test("every quoting of a Symfony 404 gives one pattern per shape, whatever the U
     (u) => `NotFoundHttpException: No route found for "GET ${u}" (from "https://ref.example.com/${u.length}")`,
     (u) => String.raw`{"message":"NotFoundHttpException: "No route found for "GET ${u}"" at /app/x.php line 45"}`,
     (u) => `request.CRITICAL: NotFoundHttpException: "No route found for "GET ${u}"" at /app/x.php line 144`,
-    (u) => `No route found for "get ${u}"`,
+    (u) => `No route found for "HEAD ${u}"`,
   ];
   for (const shape of shapes) {
     const a = fingerprint(shape("https://doghelp.example.com/wp-login.php"));
@@ -281,4 +281,10 @@ test("every quoting of a Symfony 404 gives one pattern per shape, whatever the U
     assert.equal(a, fingerprint(shape("/a/b/c.php")), shape("u"));
     assert.ok(a.includes("<url>"));
   }
+});
+
+test("only a quoted URL after No route found for is normalised, and the method keeps its case", () => {
+  assert.equal(fingerprint('No route found for "GET /a/b"'), "No route found for GET <url>");
+  assert.equal(fingerprint("no route found for the thing in the config file"), "no route found for the thing in the config file");
+  assert.equal(fingerprint("No route found for the thing"), "No route found for the thing");
 });

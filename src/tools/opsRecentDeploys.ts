@@ -171,10 +171,18 @@ export const opsRecentDeploys = defineTool({
         links.set(keyOf(l.item), linkOf(d, l.service.image.tag));
         if (repos.get(l.repo!)?.guess) guessedRepos.add(keyOf(l.item));
       }
+      // A tag that is the CURRENT image tag of an update of the window that no deployment claimed (a slow build: the deployment
+      // was created long before the rollout) is not absent from Swarm. Never a previous_image tag, and never a tag whose update is
+      // already linked to a deployment (an older redeploy of the same tag is superseded and stays listed).
+      const running = new Map<string, Set<string>>();
+      for (const l of looked) {
+        if (l.repo === undefined || links.has(keyOf(l.item)) || !l.service.image.tag || !ownsImage(l.service.image.name, l.repo, ctx.github.owner)) continue;
+        running.set(l.repo, (running.get(l.repo) ?? new Set<string>()).add(bareTag(l.service.image.tag)));
+      }
       const listed: Item[] = [];
       for (const [repo, deployments] of byRepo) {
         for (const d of deployments) {
-          if (matched.has(d.id) || !inWindow(d.created_at)) continue;
+          if (matched.has(d.id) || !inWindow(d.created_at) || (isTagRef(d.ref) && running.get(repo)?.has(bareTag(d.ref)))) continue;
           const { server, stack } = repos.get(repo)!;
           listed.push({ server, repo, ...(stack === undefined ? {} : { stack }), at: d.created_at, github: linkOf(d), github_only: true, ...(repos.get(repo)!.guess ? { repo_guess: true as const } : {}) });
         }

@@ -19,16 +19,22 @@ export const stackLevelOnly = (stack: string | undefined, matched: string[]): bo
 export const spanSeconds = (window: TimeWindow): number => Math.round((window.to.getTime() - window.from.getTime()) / 1000);
 
 // Container starts inside the window, counted from the start-time values themselves: every change of a series' value is
-// a restart, and a series whose first start time lies inside the window is one more start. Empty when the series is absent.
+// a restart, and a series whose first start time lies inside the window is one more start. cAdvisor start times are whole
+// seconds: the window is [floor(from), floor(to)) so an instant at 04:20:19.194 puts a container started at 04:20:19 on the
+// after side only. Empty when the series is absent.
 export function containerStartsQuery(server: string, service: string, window: TimeWindow): string {
   const x = `container_start_time_seconds{${eq("server", server)},${eq("service_name", service)}}`;
   const span = `${spanSeconds(window)}s`;
-  return `((sum(changes(${x}[${span}])) or vector(0)) + (count(min_over_time(${x}[${span}]) > ${Math.floor(window.from.getTime() / 1000)}) or vector(0))) and on() count(max_over_time(${x}[${span}]))`;
+  const from = Math.floor(window.from.getTime() / 1000);
+  const to = Math.floor(window.to.getTime() / 1000);
+  return `((sum(changes(${x}[${span}])) or vector(0)) + (count((min_over_time(${x}[${span}]) >= ${from}) < ${to}) or vector(0))) and on() count(max_over_time(${x}[${span}]))`;
 }
 
 // Traefik's default histogram has 0.1 s as its first bucket: a p95 inside it is only known to be below that.
 export const FIRST_BUCKET_S = 0.1;
 export const FIRST_BUCKET_LABEL = "below 100 ms (first histogram bucket, assuming Traefik default buckets)";
+export const LAST_BUCKET_S = 5;
+export const LAST_BUCKET_LABEL = "at or above 5 s (last histogram bucket, assuming Traefik default buckets)";
 export const FIRST_BUCKET_NOTE = `${FIRST_BUCKET_LABEL}: upper bound`;
 // Rates need at least four scrapes in their range to see a counter that moves rarely.
 export const rateRange = (step: number, scrape = 15): string => `${Math.max(step, 4 * scrape)}s`;

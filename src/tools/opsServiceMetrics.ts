@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { eq } from "../metrics/labels";
-import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, p95Query, rateRange, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
-import { coverageNote, coverageStart, coveredWindow, type Floor, freshness, NO_DATA, scrapeSeconds, sig, formatMetric, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds } from "../metrics/series";
+import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, LAST_BUCKET_LABEL, LAST_BUCKET_S, p95Query, rateRange, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
+import { coverageNote, coverageStart, peakOf, coveredWindow, type Bounds, freshness, NO_DATA, scrapeSeconds, sig, formatMetric, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds } from "../metrics/series";
 import { resolveTraefikNames } from "./traefikNames";
 import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
@@ -43,21 +43,27 @@ export const opsServiceMetrics = defineTool({
     const trafficPartial = coverageNote(trafficStart, requested.from, step0);
 
     const noTraffic = trafficPartial ?? `no Traefik traffic for ${names.join(", ")}${guessed ? " (names guessed)" : ""}`;
-    const ranged = (metric: string, unit: string, promql: string, emptyNote?: string, floor?: Floor): Promise<MetricItem> =>
-      ctx.prom.queryRange(promql, window, step, { signal: ctx.signal }).then((series) => metricItem(metric, unit, series[0], emptyNote, freshness(window.to, step), floor));
+    const ranged = (metric: string, unit: string, promql: string, emptyNote?: string, bounds?: Bounds, peak = false): Promise<MetricItem> =>
+      ctx.prom.queryRange(promql, window, step, { signal: ctx.signal }).then(async (series) => {
+        const item = metricItem(metric, unit, series[0], emptyNote, freshness(window.to, step), bounds);
+        if (!peak || item.max === null) return item;
+        // A short peak is averaged away on the coarse grid of a long window: the max comes from a fine subquery.
+        const top = await peakOf(ctx.prom, promql, window, ctx.signal);
+        return top !== undefined && top > item.max ? { ...item, max: sig(top) } : item;
+      });
     const total = (metric: string, promql: string): Promise<MetricItem> =>
       ctx.prom.query(promql, window.to, { signal: ctx.signal }).then((s) => scalarItem(metric, "requests", s[0]?.value, noTraffic));
 
     const [cpu, memory, memoryPct, restarts, rx, tx, rps, errors, p95, reqTotal, errTotal, matched] = await Promise.all([
-      ranged("cpu", "cores", `sum(rate(container_cpu_usage_seconds_total{${sel}}[${range}]))`),
+      ranged("cpu", "cores", `sum(rate(container_cpu_usage_seconds_total{${sel}}[${range}]))`, undefined, undefined, true),
       ranged("memory_working_set", "MiB", `sum(container_memory_working_set_bytes{${sel}}) / 1048576`),
       ranged("memory_of_limit", "%", `100 * sum(container_memory_working_set_bytes{${sel}}) / (sum(container_spec_memory_limit_bytes{${sel}}) > 0)`, "no memory limit set"),
       ctx.prom.query(containerStartsQuery(args.server, args.service, window), window.to, { signal: ctx.signal }).then((s) => scalarItem("container_starts", "count", s[0]?.value)),
-      ranged("network_rx", "B/s", `sum(rate(container_network_receive_bytes_total{${sel}}[${range}]))`),
-      ranged("network_tx", "B/s", `sum(rate(container_network_transmit_bytes_total{${sel}}[${range}]))`),
-      ranged("traefik_requests", "req/s", `sum(rate(${requests}[${range}]))`, noTraffic),
+      ranged("network_rx", "B/s", `sum(rate(container_network_receive_bytes_total{${sel}}[${range}]))`, undefined, undefined, true),
+      ranged("network_tx", "B/s", `sum(rate(container_network_transmit_bytes_total{${sel}}[${range}]))`, undefined, undefined, true),
+      ranged("traefik_requests", "req/s", `sum(rate(${requests}[${range}]))`, noTraffic, undefined, true),
       ranged("traefik_5xx", "req/s", `sum(rate(traefik_service_requests_total{${traefik},code=~"5.."}[${range}])) or (sum(rate(${requests}[${range}])) * 0)`, noTraffic),
-      ranged("traefik_p95_latency", "s", p95Query(`rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])`), noTraffic, { value: FIRST_BUCKET_S, label: FIRST_BUCKET_LABEL }),
+      ranged("traefik_p95_latency", "s", p95Query(`rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])`), noTraffic, { floor: { value: FIRST_BUCKET_S, label: FIRST_BUCKET_LABEL }, ceil: { value: LAST_BUCKET_S, label: LAST_BUCKET_LABEL } }),
       total("traefik_requests_total", totalQuery(requests, requests, span)),
       total("traefik_5xx_total", totalQuery(`traefik_service_requests_total{${traefik},code=~"5.."}`, requests, span)),
       ctx.prom.query(`count by (service) (max_over_time(${requests}[${span}]))`, window.to, { signal: ctx.signal }),
@@ -73,7 +79,7 @@ export const opsServiceMetrics = defineTool({
     ].filter(Boolean);
     const shared = (i: MetricItem): MetricItem => (traefikNotes.length && i.last !== null ? { ...i, note: [...(i.note ? [i.note] : []), ...traefikNotes].join("; ") } : i);
     // Where the data does not cover the window, an empty answer is not "no data".
-    const covered = (i: MetricItem): MetricItem => (containerPartial && !i.note?.includes(containerPartial) && !i.metric.startsWith("traefik") ? { ...i, note: i.last === null ? containerPartial : [i.note, containerPartial].filter(Boolean).join("; ") } : i);
+    const covered = (i: MetricItem): MetricItem => (containerPartial && !i.note?.includes(containerPartial) && !i.metric.startsWith("traefik") ? { ...i, note: i.last === null && i.note !== "no memory limit set" ? containerPartial : [i.note, containerPartial].filter(Boolean).join("; ") } : i);
     const all = [cpu, memory, memoryPct, restarts, rx, tx, shared(rps), shared(errors), shared(p95), shared(reqTotal), shared(errTotal)].map(covered);
     const withData = all.filter((i) => i.last !== null).length;
     // The generic "not running / not scraped" hint only makes sense when nothing at all was found.

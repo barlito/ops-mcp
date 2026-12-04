@@ -249,3 +249,23 @@ test("a series counts as born only when it was not seen for a long lookback and 
   const total = seen.find((q) => q.startsWith("(((sum(increase(traefik_service_requests_total{"))!;
   assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21600s\] offset 1800s\)/);
 });
+
+test("a p95 at the last finite bucket is flagged as a lower bound, scoped to its points", async () => {
+  const end = 1780315200;
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("histogram_quantile") ? [{ labels: {}, points: [[end - 120, 0.4], [end - 60, 5], [end, 5]] as Array<[number, number]> }] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "1h" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "traefik_p95_latency")!.note!, /2 of 3 points at or above 5 s \(last histogram bucket, assuming Traefik default buckets\): lower bounds/);
+});
+
+test("no memory limit set is kept next to the partial-coverage note", async () => {
+  const end = 1780315200;
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({ queryRange: async (q) => (q.startsWith("count(") ? [{ labels: {}, points: [[end - 3600, 1]] as Array<[number, number]> }] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "7d" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "memory_of_limit")!.note!, /^no memory limit set; metrics only from/);
+});

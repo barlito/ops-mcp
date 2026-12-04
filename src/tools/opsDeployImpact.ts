@@ -1,12 +1,12 @@
 import { z } from "zod";
 import { timeOf } from "../cluster/swarm";
-import { linkOf, resolveRepo } from "../github/fuse";
+import { linkOf, matchDeployment, resolveRepo } from "../github/fuse";
 import { countLines } from "../logs/count";
 import { SAMPLE_LINES } from "../logs/fetch";
 import { distinctDisplay } from "../logs/fingerprint";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
-import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, p95Query, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
+import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, LAST_BUCKET_LABEL, LAST_BUCKET_S, p95Query, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
 import { coverageNote, coverageStart, minStepSeconds } from "../metrics/series";
 import { redactAll } from "../platform/redact/secrets";
 import { resolveTraefikNames } from "./traefikNames";
@@ -103,17 +103,28 @@ export const opsDeployImpact = defineTool({
     let version: string | undefined;
     let rolledBack = false;
     let movedToStart = false;
+    let unlinked = false;
     if (args.deploy_id !== undefined) {
       if (!ctx.github) throw new ToolError("backend_unavailable", "GitHub Deployments are not configured: pass ts instead of deploy_id.");
       const repo = resolveRepo(service, ctx.registry);
       if (repo === undefined) throw new ToolError("invalid_arguments", `No repository known for ${args.service} (registry stack_projects, or a stack named like the repository): pass ts instead of deploy_id.`);
       const deployment = await ctx.github.deployment(repo, args.deploy_id, { signal: ctx.signal });
       const created = Date.parse(deployment.created_at);
-      const related = swarmAt >= created && swarmAt - created <= ROLLOUT_MS;
+      // Only a rollout the linking rules attach to THAT deployment is its rollout (not the next deployment's, minutes later).
+      // After an automatic rollback the failed image is gone from the spec: the deployment is related by time alone.
+      const related = rollbackState
+        ? swarmAt >= created && swarmAt - created <= ROLLOUT_MS
+        : matchDeployment(
+          { at: swarmAt, images: [service.image], changed: service.previous_image === undefined || JSON.stringify(service.previous_image) !== JSON.stringify(service.image), hasState: service.update_status !== undefined },
+          [deployment],
+          repo,
+          ctx.github.owner,
+        ) !== undefined;
       rolledBack = related && rollbackState;
       const rolledOut = related && !rolledBack;
       instant = rolledOut ? swarmAt : created;
       version = linkOf(deployment, rolledOut ? service.image.tag : undefined).tag;
+      unlinked = !related;
     } else {
       instant = parseInstant(args.ts!, "ts").getTime();
       // A ts inside the current rollout (e.g. its end, as `at` of ops_recent_deploys) is moved to the rollout start.
@@ -201,6 +212,7 @@ export const opsDeployImpact = defineTool({
       const none = trafficMissing ? undefined : empty[0] && empty[1] ? `no Traefik traffic for ${names.join(", ")}` : empty[0] ? "no Traefik traffic before the deploy" : empty[1] ? "no Traefik traffic after the deploy" : undefined;
       return [trafficMissing, none, shared].filter(Boolean).join("; ") || undefined;
     };
+    const topSides = latency.flatMap((r, i) => (r.value !== null && r.value >= LAST_BUCKET_S * 1000 ? [["before", "after"][i]!] : []));
     const boundSides = latency.flatMap((r, i) => (r.value !== null && r.value <= FIRST_BUCKET_S * 1000 ? [["before", "after"][i]!] : []));
     // The rollout's own containers only fall in the after window when the instant is not past its start.
     const rolloutInAfter = swarmAt >= instant && swarmAt < after.to.getTime();
@@ -212,7 +224,7 @@ export const opsDeployImpact = defineTool({
     const metrics: Metric[] = [
       metric("error_logs", "lines", errors[0], errors[1], patternNote),
       metric("traefik_5xx", "%", rate[0], rate[1], traffic(rate)),
-      metric("traefik_p95_latency", "ms", latency[0], latency[1], traffic(latency), boundSides.length ? `${boundSides.join(" and ")} p95 ${FIRST_BUCKET_LABEL}: upper bound` : undefined),
+      metric("traefik_p95_latency", "ms", latency[0], latency[1], traffic(latency), [boundSides.length ? `${boundSides.join(" and ")} p95 ${FIRST_BUCKET_LABEL}: upper bound` : "", topSides.length ? `${topSides.join(" and ")} p95 ${LAST_BUCKET_LABEL}: lower bound` : ""].filter(Boolean).join("; ") || undefined),
       metric("traefik_requests", "requests", volume[0], volume[1], traffic(volume)),
       metric("container_starts", "count", starts[0], starts[1], [rolloutInAfter ? "after includes the rollout's own containers" : undefined, containerMissing].filter(Boolean).join("; ") || undefined),
       metric("swarm_failed_tasks", "count", taskCount(before), taskCount(after), tasks.note ?? "Swarm keeps only a few past tasks per slot", latestError ? `latest after: ${latestError.slice(0, 120)}` : undefined),
@@ -237,7 +249,7 @@ export const opsDeployImpact = defineTool({
     const volume_ = by.get("traefik_requests")!;
     const reqs = volume_.before === null || volume_.after === null ? "" : `${volume_.before}→${volume_.after} req`;
     const lat = by.get("traefik_p95_latency")!;
-    const bound = (v: number): string => (v <= FIRST_BUCKET_S * 1000 ? "<100" : String(v));
+    const bound = (v: number): string => (v <= FIRST_BUCKET_S * 1000 ? "<100" : v >= LAST_BUCKET_S * 1000 ? `≥${v}` : String(v));
     const p95Part = lat.before === null || lat.after === null ? undefined : `p95 ${bound(lat.before)}→${bound(lat.after)} ms`;
     const failedTaskChange = by.get("swarm_failed_tasks")!;
     const parts = [
@@ -249,6 +261,7 @@ export const opsDeployImpact = defineTool({
     ].filter((p): p is string => p !== undefined);
     const notes = [
       partial ? `after-window partial: ${Math.round(span / MINUTE_MS)} of ${Math.round(length / MINUTE_MS)} min` : undefined,
+      unlinked ? "no Swarm rollout linked to this deployment, using its creation time" : undefined,
       movedToStart ? `ts inside the rollout: using its start ${new Date(instant).toISOString().slice(0, 19)}Z` : undefined,
       rolledBack ? `Swarm rolled back to ${service.image.tag ?? "the previous image"}` : undefined,
     ].filter((n): n is string => n !== undefined);

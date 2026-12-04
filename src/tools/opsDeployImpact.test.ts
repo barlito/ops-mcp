@@ -354,7 +354,7 @@ test("container starts are counted from the start-time values: changes plus seri
   await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
   const starts = seen.filter((q) => q.includes("container_start_time_seconds"));
   assert.equal(starts.length, 2);
-  for (const q of starts) assert.match(q, /sum\(changes\(container_start_time_seconds\{server="ovh-prod-1",service_name="carapp_php"\}\[1800s\]\)\).*count\(min_over_time\(container_start_time_seconds\{[^}]*\}\[1800s\]\) > \d+\)/);
+  for (const q of starts) assert.match(q, /sum\(changes\(container_start_time_seconds\{server="ovh-prod-1",service_name="carapp_php"\}\[1800s\]\)\).*count\(\(min_over_time\(container_start_time_seconds\{[^}]*\}\[1800s\]\) >= \d+\) < \d+\)/);
 });
 
 test("the traffic note names the partial coverage even when both sides have a reading", async () => {
@@ -385,4 +385,34 @@ test("request counts include the series born inside the window", async () => {
   const counts = seen.filter((q) => q.includes("sum(increase(traefik_service_requests_total"));
   assert.ok(seen.some((q) => q.startsWith("100 * (((sum(increase(") && q.includes(") / (((sum(increase(")), "the guards are parenthesised: `and` binds looser than `/`");
   assert.ok(counts.length >= 4 && counts.every((q) => q.includes("unless ignoring(__name__) last_over_time(") && q.includes("offset 1800s")), counts[0]);
+});
+
+test("whole-second cAdvisor start times: an instant inside a second counts the container on the after side only", async () => {
+  const instant = "2026-06-01T11:30:00.194Z";
+  const sec = Math.floor(Date.parse(instant) / 1000);
+  const seen: string[] = [];
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER, Date.parse(instant)), prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
+  await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: instant });
+  const starts = seen.filter((q) => q.includes("min_over_time(container_start_time_seconds"));
+  assert.equal(starts.length, 2);
+  const [before, after] = starts.sort((a, b) => Number(a.match(/< (\d+)\)/)![1]) - Number(b.match(/< (\d+)\)/)![1]));
+  assert.match(before!, new RegExp(`\\) < ${sec}\\) or vector`), "before ends before the floored instant");
+  assert.match(after!, new RegExp(`>= ${sec}\\)`), "after starts at the floored instant, inclusive");
+});
+
+test("a deployment the linking rules do not attach to the current rollout uses its own creation time and says no rollout is linked", async () => {
+  const github = { recentDeployments: async () => [], deployment: async () => ghDeployment({ id: 7, ref: "v1.4.2", created_at: "2026-06-01T11:20:00Z" }) };
+  const c = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER, Date.parse("2026-06-01T11:20:00Z")), prom: prom({ rate: [0.1, 3.2], p95: [180, 950], starts: [0, 2] }, [], Date.parse("2026-06-01T11:20:00Z")), github });
+  const r = await c.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 7 });
+  assert.equal((r.structuredContent?.window as { from: string }).from, "2026-06-01T10:50:00.000Z");
+  assert.match(r.structuredContent?.summary as string, /no Swarm rollout linked to this deployment, using its creation time/);
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.2: /);
+});
+
+test("a p95 at the last finite bucket is a lower bound", async () => {
+  const top = fakeProm({ query: async (q) => (q.includes("histogram_quantile") ? [{ labels: {}, value: 5000 }] : q.includes("container_start_time_seconds") ? [{ labels: {}, value: 1 }] : [{ labels: {}, value: 1 }]) });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: top });
+  const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
+  assert.match(metrics(r).get("traefik_p95_latency")!.note, /before and after p95 at or above 5 s \(last histogram bucket, assuming Traefik default buckets\): lower bound/);
+  assert.match(r.structuredContent?.summary as string, /p95 ≥5000→≥5000 ms/);
 });

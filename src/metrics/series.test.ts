@@ -50,9 +50,14 @@ test("large values keep every integer digit, only decimals are rounded", () => {
 
 test("points at or below a floor are upper bounds: counted in a scoped note, the average stays and is said to be one too", () => {
   const series = { labels: {}, points: [0.1, 0.1, 0.5, 0.7].map((v, i): [number, number] => [i, v]) };
-  const item = metricItem("p95", "s", series, undefined, undefined, { value: 0.1, label: "below 100 ms" });
+  const item = metricItem("p95", "s", series, undefined, undefined, { floor: { value: 0.1, label: "below 100 ms" } });
   assert.match(item.note!, /^2 of 4 points below 100 ms: upper bounds, so the avg is one too$/);
   assert.equal(item.avg, 0.35);
   assert.equal(item.min, 0.1);
-  assert.equal(metricItem("p95", "s", { labels: {}, points: [[0, 0.5]] }, undefined, undefined, { value: 0.1, label: "x" }).note, undefined);
+  assert.equal(metricItem("p95", "s", { labels: {}, points: [[0, 0.5]] }, undefined, undefined, { floor: { value: 0.1, label: "x" } }).note, undefined);
+});
+
+test("points at the last finite bucket are lower bounds", () => {
+  const series = { labels: {}, points: [1, 5, 5].map((v, i): [number, number] => [i, v]) };
+  assert.equal(metricItem("p95", "s", series, undefined, undefined, { ceil: { value: 5, label: "at or above 5 s (last histogram bucket)" } }).note, "2 of 3 points at or above 5 s (last histogram bucket): lower bounds");
 });

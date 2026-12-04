@@ -348,3 +348,13 @@ test("the first line of a page never overflows: a budget smaller than the ellips
   const line = items(await call("ops_logs_query", { max_bytes: 1024 }))[0]!.line as string;
   assert.ok(Buffer.byteLength(JSON.stringify(line)) < 1024);
 });
+
+test("ops_logs_query_raw: metric points never exceed until", async () => {
+  const until = "2026-06-01T11:00:00Z";
+  const endSec = Date.parse(until) / 1000;
+  const loki = new FakeLoki(lines(1));
+  loki.queryRange = async () => ({ type: "series", series: [{ labels: { n: "a" }, points: [[endSec - 60, "1"], [endSec, "2"], [endSec + 60, "3"], [endSec + 120, "4"]] as Array<[number, string]> }] });
+  const { call } = await connect([opsLogsQueryRaw], { loki });
+  const r = await call("ops_logs_query_raw", { logql: 'sum by (n) (rate({server=~".+"}[1m]))', since: "30m", until });
+  assert.deepEqual(items(r)[0]!.points.map((p: [number, string]) => p[0]), [endSec - 60, endSec]);
+});

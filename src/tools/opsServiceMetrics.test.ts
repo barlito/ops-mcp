@@ -242,12 +242,12 @@ test("a failed coverage probe is never taken as covered: the notes say coverage 
   assert.ok(items.filter((i) => i.last === null).every((i) => /coverage unknown/.test(i.note ?? "") && !/no Traefik traffic|no data/.test(i.note ?? "")));
 });
 
-test("a series counts as born only when it was not seen for a long lookback and starts small", async () => {
+test("a series counts as born only when it was not seen for a long lookback, nor in the first two scrapes of the window, and starts small", async () => {
   const seen: string[] = [];
   const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
   await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "30m" });
   const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
-  assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21600s\] offset 1800s\)/);
+  assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21630s\] offset 1770s\)/);
 });
 
 test("a p95 at the last finite bucket is flagged as a lower bound, scoped to its points", async () => {
@@ -276,4 +276,20 @@ test("window totals are last minus first per series without resets, increase() o
   await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "30m" });
   const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
   assert.match(total, /last_over_time\(.*?\[1800s\]\) - min_over_time\(.*?\[1800s\]\)\) and \(resets\(.*?\[1800s\]\) == 0\)\) or \(increase\(.*?\[1800s\]\) and \(resets\(.*?\[1800s\]\) > 0\)\)/);
+});
+
+test("totals start at the coverage start of the service's own Traefik series, with no tolerance", async () => {
+  const end = 1780315200;
+  const seen: string[] = [];
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({
+      // The service's Traefik series start 600 s into a 1 h window: within the two-step tolerance of the coarse grid (150 s).
+      queryRange: async (q) => (q.startsWith("count(traefik_service_requests_total") ? [{ labels: {}, points: [[end - 3000, 1]] as Array<[number, number]> }] : []),
+      query: async (q) => (seen.push(q), []),
+    }),
+  });
+  await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "1h" });
+  const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
+  assert.match(total, /last_over_time\(.*?\[3000s\]\) - min_over_time/);
 });

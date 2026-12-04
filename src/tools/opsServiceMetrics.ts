@@ -25,18 +25,22 @@ export const opsServiceMetrics = defineTool({
     const step0 = minStepSeconds(requested);
     const probe = (promql: string) => coverageStart(ctx.prom, promql, requested, step0, ctx.signal);
     const probeMetric = `container_memory_working_set_bytes{${eq("server", args.server)}}`;
-    const [names_, containerStart, trafficStart, scrape] = await Promise.all([
-      resolveTraefikNames(ctx, server!, args.service),
+    const { matcher: traefik, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service);
+    // The Traefik probe follows the service's own series: other services of the server may have been there much longer.
+    const [containerStart, trafficStart, scrape] = await Promise.all([
       probe(`count(${probeMetric})`),
-      probe(`count(traefik_service_requests_total{${eq("server", args.server)}})`),
+      probe(`count(${requestsSeries(traefik)})`),
       scrapeSeconds(ctx.prom, probeMetric, requested.to, ctx.signal),
     ]);
-    const { matcher: traefik, stack, names, sharedWith, guessed, sharingUnknown } = names_;
     // Stats and steps are computed where the data exists, not on a mostly empty window.
     const window = coveredWindow(requested, containerStart, step0);
     const step = minStepSeconds(window);
     const range = rateRange(step, scrape);
     const span = `${spanSeconds(window)}s`;
+    // Totals start at the coverage start of the Traefik series themselves, with no tolerance: a relabelled series carries old
+    // cumulative values from there and must not be taken for a new one.
+    const totalFrom = trafficStart.start !== undefined && trafficStart.start.getTime() > window.from.getTime() ? trafficStart.start : window.from;
+    const totalSpan = Math.max(0, spanSeconds({ from: totalFrom, to: window.to }));
     const sel = `${eq("server", args.server)},${eq("service_name", args.service)}`;
     const requests = requestsSeries(traefik);
     const containerPartial = coverageNote(containerStart, requested.from, step0);
@@ -64,8 +68,8 @@ export const opsServiceMetrics = defineTool({
       ranged("traefik_requests", "req/s", `sum(rate(${requests}[${range}]))`, noTraffic, undefined, true),
       ranged("traefik_5xx", "req/s", `sum(rate(traefik_service_requests_total{${traefik},code=~"5.."}[${range}])) or (sum(rate(${requests}[${range}])) * 0)`, noTraffic),
       ranged("traefik_p95_latency", "s", p95Query(`rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])`), noTraffic, { floor: { value: FIRST_BUCKET_S, label: FIRST_BUCKET_LABEL }, ceil: { value: LAST_BUCKET_S, label: LAST_BUCKET_LABEL } }),
-      total("traefik_requests_total", totalQuery(requests, requests, span)),
-      total("traefik_5xx_total", totalQuery(`traefik_service_requests_total{${traefik},code=~"5.."}`, requests, span)),
+      total("traefik_requests_total", totalQuery(requests, requests, totalSpan, scrape)),
+      total("traefik_5xx_total", totalQuery(`traefik_service_requests_total{${traefik},code=~"5.."}`, requests, totalSpan, scrape)),
       ctx.prom.query(`count by (service) (max_over_time(${requests}[${span}]))`, window.to, { signal: ctx.signal }),
     ]);
 

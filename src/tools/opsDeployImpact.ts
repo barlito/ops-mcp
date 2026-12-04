@@ -7,7 +7,7 @@ import { distinctDisplay } from "../logs/fingerprint";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
 import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, LAST_BUCKET_LABEL, LAST_BUCKET_S, p95Query, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
-import { coverageNote, coverageStart, minStepSeconds } from "../metrics/series";
+import { coverageNote, coverageStart, minStepSeconds, scrapeSeconds } from "../metrics/series";
 import { redactAll } from "../platform/redact/secrets";
 import { resolveTraefikNames } from "./traefikNames";
 import { ToolError, type TimeWindow, defineTool, envelopeSchema, nameParam, parseInstant, resolveServers, scopeShape } from "./contract";
@@ -157,17 +157,25 @@ export const opsDeployImpact = defineTool({
     const prom = (promql: string, w: TimeWindow): Promise<number | null> => ctx.prom.query(promql, w.to, { signal: ctx.signal }).then((s) => s[0]?.value ?? null);
     const { matcher, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service, service);
     const requests = requestsSeries(matcher);
-    // Counted with the series born inside the window (Traefik creates code="500" at 1); empty without any traffic.
-    const increase = (w: TimeWindow, selectorExtra = ""): string => totalQuery(`traefik_service_requests_total{${matcher}${selectorExtra}}`, `traefik_service_requests_total{${matcher}}`, `${spanSeconds(w)}s`);
-    const errorRate = (w: TimeWindow): string => `100 * ${increase(w, ',code=~"5.."')} / ${increase(w)}`;
     const p95 = (w: TimeWindow): string => `1000 * ${p95Query(`increase(traefik_service_request_duration_seconds_bucket{${matcher}}[${spanSeconds(w)}s])`)}`;
     // Metrics only exist from some date: a before-window they do not cover says nothing about traffic or starts.
     const whole: TimeWindow = { from: before.from, to: after.to };
     const coverStep = minStepSeconds(whole);
-    const [trafficStart, containerStart] = await Promise.all([
-      coverageStart(ctx.prom, `count(traefik_service_requests_total{server="${args.server}"})`, whole, coverStep, ctx.signal),
+    const [trafficStart, containerStart, scrape] = await Promise.all([
+      coverageStart(ctx.prom, `count(traefik_service_requests_total{${matcher}})`, whole, coverStep, ctx.signal),
       coverageStart(ctx.prom, `count(container_memory_working_set_bytes{server="${args.server}"})`, whole, coverStep, ctx.signal),
+      scrapeSeconds(ctx.prom, `traefik_service_requests_total{${matcher}}`, whole.to, ctx.signal),
     ]);
+    // Totals start at the coverage start of the Traefik series, with no tolerance (relabelled series carry old cumulative values);
+    // counted with the series born inside the window (Traefik creates code="500" at 1); empty without any traffic.
+    const increase = (w: TimeWindow, selectorExtra = ""): string => {
+      const from = trafficStart.start !== undefined && trafficStart.start.getTime() > w.from.getTime() ? trafficStart.start : w.from;
+      const covered: TimeWindow = { from, to: w.to };
+      // Nothing of the window is covered: an expression that is always empty.
+      if (spanSeconds(covered) <= 0) return "(vector(1) == 0)";
+      return totalQuery(`traefik_service_requests_total{${matcher}${selectorExtra}}`, `traefik_service_requests_total{${matcher}}`, spanSeconds(covered), scrape);
+    };
+    const errorRate = (w: TimeWindow): string => `100 * ${increase(w, ',code=~"5.."')} / ${increase(w)}`;
     const trafficMissing = coverageNote(trafficStart, before.from, coverStep);
     const containerMissing = coverageNote(containerStart, before.from, coverStep);
     const both = <T>(fn: (w: TimeWindow) => Promise<T>): Promise<[T, T]> => Promise.all([fn(before), fn(after)]);

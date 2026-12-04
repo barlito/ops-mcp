@@ -384,7 +384,7 @@ test("request counts include the series born inside the window", async () => {
   await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
   const counts = seen.filter((q) => q.includes("last_over_time(traefik_service_requests_total") && q.includes("resets("));
   assert.ok(seen.some((q) => q.startsWith("100 * (((sum(((last_over_time(") && q.includes(") / (((sum(((last_over_time(")), "the guards are parenthesised: `and` binds looser than `/`");
-  assert.ok(counts.length >= 4 && counts.every((q) => q.includes("unless ignoring(__name__) last_over_time(") && q.includes("offset 1800s")), counts[0]);
+  assert.ok(counts.length >= 4 && counts.every((q) => q.includes("unless ignoring(__name__) last_over_time(") && q.includes("offset 1770s")), counts[0]);
 });
 
 test("whole-second cAdvisor start times: an instant inside a second counts the container on the after side only", async () => {

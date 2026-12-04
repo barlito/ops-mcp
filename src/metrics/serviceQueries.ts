@@ -41,20 +41,27 @@ export const rateRange = (step: number, scrape = 15): string => `${Math.max(step
 // Interpolating inside the first bucket would invent a precise value: report its upper bound instead.
 export const p95Query = (buckets: string): string => `clamp_min(histogram_quantile(0.95, sum by (le) (${buckets})), ${FIRST_BUCKET_S})`;
 
-// Increase of a counter over the window including series born inside it: Traefik creates code="500" at 1, and increase()
-// never sees the first value of a series. A series is born when it starts small (<= 10) and had no sample in a lookback
-// before the window (at least 6 h, whatever the window): one that returns after a scrape gap is not new.
+// Increase of a counter over the last `span` seconds, without extrapolation, including series born inside it.
+// - A series without resets counts last minus first in the window (increase() stretches a sparse counter toward the window
+//   start); only a series that reset falls back to increase().
+// - Traefik creates code="500" at 1, which increase() never sees. A series is born when it starts small (<= 10) and has no sample
+//   in a lookback before the window (at least 6 h) NOR in the first two scrape intervals of the window: a series that is there
+//   from the start of the window's coverage (relabelled, carrying old cumulative values) is not new. The caller starts the
+//   window at the coverage start of the job, with no tolerance.
 const BORN_MAX_FIRST_VALUE = 10;
 const MIN_LOOKBACK_SECONDS = 6 * 3600;
-export function increaseWithBirths(x: string, span: string): string {
-  const lookback = `${Math.max(Number.parseInt(span, 10), MIN_LOOKBACK_SECONDS)}s`;
-  const born = `sum((min_over_time(${x}[${span}]) <= ${BORN_MAX_FIRST_VALUE}) unless ignoring(__name__) last_over_time(${x}[${lookback}] offset ${span}))`;
-  // Without extrapolation: increase() stretches a sparse counter toward the window start. A series without resets counts
-  // last minus first in the window; only a series that reset falls back to increase().
+export function increaseWithBirths(x: string, spanSeconds: number, scrape = 15): string {
+  const span = `${spanSeconds}s`;
+  const grace = 2 * scrape;
+  const lookback = Math.max(spanSeconds, MIN_LOOKBACK_SECONDS) + grace;
+  const born =
+    spanSeconds > grace
+      ? `sum((min_over_time(${x}[${span}]) <= ${BORN_MAX_FIRST_VALUE}) unless ignoring(__name__) last_over_time(${x}[${lookback}s] offset ${spanSeconds - grace}s))`
+      : "vector(0) * 0";
   const plain = `((last_over_time(${x}[${span}]) - min_over_time(${x}[${span}])) and (resets(${x}[${span}]) == 0))`;
   const reset = `(increase(${x}[${span}]) and (resets(${x}[${span}]) > 0))`;
   return `((sum(${plain} or ${reset}) or vector(0)) + (${born} or vector(0)))`;
 }
 
 // Empty when `guard` (the series the question is about) has no sample in the window.
-export const totalQuery = (x: string, guard: string, span: string): string => `(${increaseWithBirths(x, span)} and on() count(max_over_time(${guard}[${span}])))`;
+export const totalQuery = (x: string, guard: string, spanSeconds: number, scrape = 15): string => `(${increaseWithBirths(x, spanSeconds, scrape)} and on() count(max_over_time(${guard}[${spanSeconds}s])))`;

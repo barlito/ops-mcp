@@ -61,6 +61,16 @@ series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "lega
 // carapp's shape in prod: a sparse counter that first appears inside the window at 74 and reaches 90 (16 requests). increase() extrapolates
 // it toward the window start and over-counts; the window total must be exactly the difference. Samples every 5 minutes.
 series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "extrap@swarm", method: "GET", code: "200" }, (t) => 74 + Math.floor((t - (nowTs - 53 * 60)) / (3 * 60)), (t) => t >= nowTs - 53 * 60 && t % 300 === 0 && t <= nowTs + 60);
+// carapp at the label change (reviewer's repro): the relabelled series first appear at T0 (off the scrape grid) carrying the old
+// cumulative values 74 / 5 / 3 / 8, 5 hours before now, while the container series only exist from T0. The truth is 15 requests.
+export const T0 = nowTs - 5 * 3600 + 7;
+series("container_memory_working_set_bytes", { server: "ovh-prod-1", service_name: "carapp_php", host_name: "a" }, () => 1e8, (t) => t >= T0);
+for (const [method, code, first, growth] of [["GET", "200", 74, 10], ["GET", "404", 5, 2], ["GET", "500", 3, 0], ["POST", "200", 8, 3]] as const) {
+  const old = { service: "carapp@swarm", method, code };
+  series("traefik_service_requests_total", old, (t) => Math.floor((first * (t - start)) / (T0 - start)), (t) => t < T0);
+  series("traefik_service_requests_total", { ...old, server: "ovh-prod-1" }, (t) => first + Math.floor((growth * (t - T0)) / (nowTs - T0)), (t) => t >= T0);
+}
+writeFileSync(`${out}.t0`, String(T0));
 // A restart that creates a new series (new container id): one start inside the last hour.
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x1"), () => nowTs - 3 * 3600, (t) => t < nowTs - 30 * 60);
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x2"), () => nowTs - 30 * 60, (t) => t >= nowTs - 30 * 60);

@@ -1,5 +1,6 @@
 // Runs against the real Prometheus of integration/metrics (see `make test.integration-metrics`).
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { PromClient } from "../metrics/PromClient";
 import { alertsSection } from "../overview/alertsSection";
@@ -89,6 +90,16 @@ test("a sparse counter that first appears inside the window is totalled without 
   // Samples every 5 minutes from 53 minutes ago: the counter went up by one every 3 minutes, so last - first is an integer of the series.
   assert.equal(total, Math.round(total), `${total} is a plain difference, not an extrapolated figure`);
   assert.ok(total >= 14 && total <= 17, `${total}`);
+});
+
+test("relabelled series carrying old cumulative values are not new series: carapp at the label change totals 15, whatever the window start", async () => {
+  const T0 = Number(readFileSync("integration/metrics/work/data.om.t0", "utf8"));
+  const { call } = await connect(tools, { prom, now });
+  for (const since of [new Date((T0 - 390) * 1000).toISOString(), new Date((T0 + 480) * 1000).toISOString(), new Date((T0 - 3600) * 1000).toISOString()]) {
+    const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+    const expected = since === new Date((T0 + 480) * 1000).toISOString() ? 14 : 15;
+    near(m.get("traefik_requests_total")?.last, expected, 1.2, `requests since ${since}`);
+  }
 });
 
 test("a restart that creates a new series counts as one start", async () => {

@@ -25,7 +25,9 @@ const WORDS = String.raw`password|passwd|pass|pwd|secret|token|api[_-]?key|key|a
 const KEYWORD = String.raw`(?-i:(?<![a-z0-9]))(?:${WORDS})(?-i:(?![a-z]))`;
 const SUFFIX = String.raw`[\w.-]{0,64}`;
 // A quoted value runs to its closing quote, or to the end of the text when the quote is never closed (a truncated log line).
-const VALUE = String.raw`(?:"(?:[^"\\]|\\[\s\S]?)*(?:"|$)|'(?:[^'\\]|\\[\s\S]?)*(?:'|$)|[^\s&"',;]+)`;
+// Inside JSON-in-JSON the quotes arrive escaped (\", \\\"): up to three backslashes, so scanning stays linear.
+const ESC_QUOTE = String.raw`\\{1,3}["']`;
+const VALUE = String.raw`(?:"(?:[^"\\]|\\[\s\S]?)*(?:"|$)|'(?:[^'\\]|\\[\s\S]?)*(?:'|$)|${ESC_QUOTE}[\s\S]*?(?:${ESC_QUOTE}|$)|[^\s&"',;]+)`;
 const SENSITIVE_NAME = new RegExp(KEYWORD, "i");
 
 // Whether a flag or variable name (--api-key, DB_PASS) holds a secret.
@@ -38,7 +40,7 @@ const REPLACERS: [RegExp, string][] = [
   [/(?<![a-z0-9])bearer\s+[A-Za-z0-9._~+/=-]{20,}/gi, "Bearer [REDACTED]"],
   [/((?<![a-z0-9])(?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]"],
   [new RegExp(String.raw`("[\w.-]{0,40}?${KEYWORD}[\w.-]{0,40}"\s*:\s*)"(?:[^"\\]|\\[\s\S]?)*(?:"|$)`, "gi"), '$1"[REDACTED]"'],
-  [new RegExp(String.raw`(${KEYWORD}${SUFFIX}["']?\s*[:=]\s*)(?!["']?\[REDACTED)${VALUE}`, "gi"), "$1[REDACTED]"],
+  [new RegExp(String.raw`(${KEYWORD}${SUFFIX}(?:${ESC_QUOTE}|["'])?\s*[:=]\s*)(?!(?:\\{1,3})?["']?\[REDACTED)${VALUE}`, "gi"), "$1[REDACTED]"],
 ];
 
 export function findSecret(text: string): { kind: string; line: number } | undefined {

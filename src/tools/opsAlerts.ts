@@ -16,11 +16,13 @@ export const opsAlerts = defineTool({
   formatItem,
   async handler(args, ctx) {
     if (args.server) resolveServers(ctx.registry, args.server);
-    const { alerts, sources, notes, noRules } = await collectAlerts(ctx.prom, ctx.grafana, { signal: ctx.signal });
+    const { alerts, sources, notes, grafana } = await collectAlerts(ctx.prom, ctx.grafana, { signal: ctx.signal });
     const items = alerts.filter((a) => inScope(a, args));
     const firing = items.filter((a) => a.state === "firing").length;
     const pending = items.filter((a) => a.state === "pending").length;
-    if (noRules) return { summary: ["No alert rules configured (Prometheus loads no rule group, Grafana is not configured), so no alert can fire", ...notes.filter((n) => !n.startsWith("Grafana alerts not included"))].join(". "), items };
-    return { summary: [`${firing} firing, ${pending} pending, ${items.length - firing - pending} other (sources: ${sources.join(", ")})`, ...notes].join(". "), items };
+    const counts = `${firing} firing, ${pending} pending, ${items.length - firing - pending} other (sources: ${sources.join(", ")})`;
+    const unknown = grafana === "ok" ? [] : notes.filter((n) => n.startsWith("alert state unknown"));
+    const rest = notes.filter((n) => !unknown.includes(n));
+    return { summary: [...unknown.map((n) => n[0]!.toUpperCase() + n.slice(1)), counts, ...rest].join(". "), items };
   },
 });

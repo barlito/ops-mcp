@@ -37,10 +37,17 @@ test("a refused token is backend_unavailable", async () => {
   });
 });
 
+test("a token without GRAFANA_URL targets http://grafana:3000", async () => {
+  const c = grafanaFromEnv({ GRAFANA_TOKEN_FILE: writeTemp("grafana-token", "glsa_secret") }) as unknown as { baseUrl: string };
+  assert.equal(c.baseUrl, "http://grafana:3000");
+});
+
 test("grafanaFromEnv: off without a URL, a client with a token file, a failing source when the token is unreadable", async () => {
   const file = writeTemp("grafana-token", "glsa_secret\n");
   assert.equal(grafanaFromEnv({}), undefined);
-  assert.equal(grafanaFromEnv({ GRAFANA_TOKEN_FILE: file }), undefined);
+  assert.ok(grafanaFromEnv({ GRAFANA_TOKEN_FILE: file }) instanceof GrafanaClient);
+  assert.ok(grafanaFromEnv({ GRAFANA_URL: "  ", GRAFANA_TOKEN_FILE: file }) instanceof GrafanaClient);
+  assert.equal(grafanaFromEnv({ GRAFANA_TOKEN_FILE: writeTemp("tok", "unset") }), undefined);
   assert.ok(grafanaFromEnv({ GRAFANA_URL: "http://g", GRAFANA_TOKEN_FILE: file }) instanceof GrafanaClient);
   for (const content of ["unset", "unset\n", "", "  \n"]) {
     assert.equal(grafanaFromEnv({ GRAFANA_URL: "http://g", GRAFANA_TOKEN_FILE: writeTemp("tok", content) }), undefined, JSON.stringify(content));

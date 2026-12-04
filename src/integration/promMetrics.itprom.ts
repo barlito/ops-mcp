@@ -94,7 +94,7 @@ test("ops_metrics_query runs raw PromQL and maps Prometheus rejections", async (
   const many = await call("ops_metrics_query", { promql: '{__name__=~".+"}', since: "1h", max_bytes: 48 * 1024 });
   assert.equal((many.structuredContent?.items as unknown[]).length, 20);
   assert.equal(many.structuredContent?.truncated, true);
-  assert.match(many.structuredContent?.summary as string, /^20 series.*more than 20 series/);
+  assert.match(many.structuredContent?.summary as string, /^20 series.*series in all, showing the 20 with the highest last value/);
   const limited = await prom.queryRange('{__name__=~".+"}', { from: new Date(Date.now() - 3600_000), to: new Date() }, 60, { limit: 3 });
   assert.equal(limited.length, 3);
   const bad = await call("ops_metrics_query", { promql: "sum(" });

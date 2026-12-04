@@ -141,3 +141,13 @@ test("Traefik notes name the queried services, the other services declaring them
   const guessed = await run([], []);
   assert.match(guessed.find((i) => i.metric === "traefik_requests")!.note!, /Traefik names guessed/);
 });
+
+test("a note says when the other services could not be listed to check name sharing", async () => {
+  const detail = { traefik_services: ["youlcoin"], networks: [] };
+  const { call } = await connect([opsServiceMetrics], {
+    cluster: () => stubSource({ getService: (async () => detail) as never, listServices: async () => Promise.reject(new Error("proxy down")) }),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "traefik_requests")!.note!, /could not be checked/);
+});

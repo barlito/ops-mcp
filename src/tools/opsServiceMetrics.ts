@@ -26,7 +26,7 @@ export const opsServiceMetrics = defineTool({
     const range = `${Math.max(step, 60)}s`;
     const span = `${spanSeconds(window)}s`;
     const sel = `${eq("server", args.server)},${eq("service_name", args.service)}`;
-    const { matcher: traefik, stack, names, sharedWith, guessed } = await resolveTraefikNames(ctx, server!, args.service);
+    const { matcher: traefik, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service);
     const requests = requestsSeries(traefik);
 
     const noTraffic = `no Traefik traffic for ${names.join(", ")}${guessed ? " (names guessed)" : ""}`;
@@ -50,6 +50,7 @@ export const opsServiceMetrics = defineTool({
     const traefikNotes = [
       stackLevelOnly(stack, matchedServices) ? `Traefik service ${matchedServices.join(", ")} is shared by the whole stack` : "",
       sharedWith.length ? `Traefik service names also declared by ${sharedWith.join(", ")}` : "",
+      sharingUnknown ? "other services' Traefik names could not be checked" : "",
       guessed ? "Traefik names guessed" : "",
     ].filter(Boolean);
     const shared = (i: MetricItem): MetricItem => (traefikNotes.length && i.last !== null ? { ...i, note: [...(i.note ? [i.note] : []), ...traefikNotes].join("; ") } : i);

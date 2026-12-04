@@ -142,7 +142,7 @@ export const opsDeployImpact = defineTool({
     const loki = withConcurrency(withSignal(ctx.loki, ctx.signal), LOKI_CONCURRENCY);
     const scope = { server: args.server, service: args.service };
     const prom = (promql: string, w: TimeWindow): Promise<number | null> => ctx.prom.query(promql, w.to, { signal: ctx.signal }).then((s) => s[0]?.value ?? null);
-    const { matcher, stack, names, sharedWith, guessed } = await resolveTraefikNames(ctx, server!, args.service, service);
+    const { matcher, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service, service);
     const requests = requestsSeries(matcher);
     const increase = (w: TimeWindow, selectorExtra = ""): string => `sum(increase(traefik_service_requests_total{${matcher}${selectorExtra}}[${spanSeconds(w)}s]))`;
     const errorRate = (w: TimeWindow): string => `100 * (${increase(w, ',code=~"5.."')} or (${increase(w)} * 0)) / ${increase(w)}`;
@@ -178,6 +178,7 @@ export const opsDeployImpact = defineTool({
     const shared = [
       stackLevelOnly(stack, matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []))) ? `Traefik service ${matched.map((s) => s.labels.service).join(", ")} is shared by the whole stack` : "",
       sharedWith.length ? `Traefik service names also declared by ${sharedWith.join(", ")}` : "",
+      sharingUnknown ? "other services' Traefik names could not be checked" : "",
       guessed ? "Traefik names guessed" : "",
     ].filter(Boolean).join("; ") || undefined;
     // "No traffic" only when the query answered empty; a failed query already carries its own note.

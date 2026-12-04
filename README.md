@@ -13,7 +13,7 @@ TypeScript, Node 24, Express 5, `@modelcontextprotocol/sdk` (stateless Streamabl
 | `ops_list_stacks` | Swarm stacks with project, health, images and last update |
 | `ops_get_service` | One service, sanitized (no env, no secret values), with its last tasks |
 | `ops_list_tasks` | Tasks of a stack or service with error, exit code and timestamps, paginated |
-| `ops_recent_deploys` | Services updated in the window with update state and image before/after, fused with the matching GitHub production deployment (tag, sha, status, run URL, creator); `started_at` is the rollout start (the `ts` for `ops_deploy_impact`), unchanged updates are hidden unless `include_unchanged`, paginated |
+| `ops_recent_deploys` | Services updated in the window with update state and image before/after, fused with the matching GitHub production deployment (tag, sha, status, run URL, creator); `started_at` is the rollout start (the `ts` for `ops_deploy_impact`), unchanged updates are hidden unless `include_unchanged`, single page (limit 50, narrow `since`/`until` beyond) |
 | `ops_deploy_impact` | Before/after comparison of one deploy: error logs and new error patterns, Traefik 5xx and p95, container starts, Swarm failed tasks |
 | `ops_logs_summary` | Log counts per service and level, plus the top recurring error patterns (normalised, with first/last seen and an example) |
 | `ops_logs_query` | Search logs by scope, substring, RE2 regex and level; redacted, cut to 400 chars, cursor pagination, window capped at 24h |

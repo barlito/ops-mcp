@@ -304,6 +304,8 @@ export interface ToolContext extends Omit<ToolDeps, "now" | "guard"> {
   now: () => Date;
   // Aborted when the client cancels or disconnects; pass it to every upstream call.
   signal: AbortSignal;
+  // The result size cap of this call.
+  maxBytes?: number;
 }
 
 export interface ToolSpec<Shape extends z.ZodRawShape, Item> {
@@ -389,7 +391,7 @@ export function defineTool<Shape extends z.ZodRawShape, Item>(spec: ToolSpec<Sha
           const untrack = guard ? guard.track() : () => {};
 
           try {
-            const ctx: ToolContext = { registry: deps.registry, cluster: deps.cluster, audit: deps.audit, loki: deps.loki, prom: deps.prom, grafana: deps.grafana, github: deps.github, auth, now: deps.now ?? (() => new Date()), signal: extra.signal };
+            const ctx: ToolContext = { registry: deps.registry, cluster: deps.cluster, audit: deps.audit, loki: deps.loki, prom: deps.prom, grafana: deps.grafana, github: deps.github, auth, now: deps.now ?? (() => new Date()), signal: extra.signal, maxBytes: resolveMaxBytes(typeof max_bytes === "number" ? max_bytes : undefined) };
             const now = ctx.now();
             const reply = await spec.handler(args as z.infer<z.ZodObject<Shape>>, ctx);
             const window = reply.window ?? windowOf(args, now);

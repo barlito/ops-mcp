@@ -323,3 +323,12 @@ test("the overview marks error patterns sampled when the newest 5000 lines were 
   assert.equal(items(r)[0]!.logs.sampled, true);
   assert.match(env(r).summary, /top carapp_php x5000 \(sampled from the newest 5000 lines\)/);
 });
+
+test("ops_logs_query keeps the first line whole when it fits and only shortens it, with an ellipsis, when it does not", async () => {
+  const long = `${"é".repeat(399)}!`;
+  const { call } = await connect([opsLogsQuery], { loki: new FakeLoki([{ ns: ns(1000), line: long }]) });
+  const roomy = items(await call("ops_logs_query", {}))[0]!.line as string;
+  assert.equal(roomy, long);
+  const tight = items(await call("ops_logs_query", { max_bytes: 1024 }))[0]!.line as string;
+  assert.ok(tight.endsWith("…") && tight.length < long.length);
+});

@@ -5,21 +5,22 @@ import { cleanLine } from "../logs/fingerprint";
 import { DAY_MS } from "../logs/patterns";
 import { isoNs, toNs } from "../logs/time";
 import { LEVELS, levelFilter, lineFilters, logQuery, selector } from "../logs/selector";
-import { clampWindow, cursorParam, decodeCursor, defineTool, encodeCursor, envelopeSchema, limitParam, resolveServers, resolveWindow, scopeShape } from "./contract";
+import { clampWindow, cursorParam, DEFAULT_MAX_BYTES, decodeCursor, defineTool, encodeCursor, envelopeSchema, limitParam, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const ItemSchema = z.object({ ts: z.string(), server: z.string(), service: z.string(), level: z.string(), line: z.string() });
 type Item = z.infer<typeof ItemSchema>;
 // `seen` = lines already returned at exactly `ns`, so lines sharing a timestamp are neither lost nor repeated.
 const CursorSchema = z.object({ ns: z.string().regex(/^\d{1,20}$/), seen: z.number().int().min(0).max(1000) });
 
-const MIN_MAX_BYTES = 1024;
-
-// The first line of a page must fit the smallest max_bytes, otherwise a page could keep nothing and never advance.
-function fitFirstLine(line: string, fixedBytes: number): string {
-  const budget = MIN_MAX_BYTES - fixedBytes;
+// The first line of a page must fit max_bytes, otherwise a page could keep nothing and never advance: it is only
+// shortened (with an ellipsis) when it really does not fit.
+function fitFirstLine(line: string, fixedBytes: number, maxBytes: number): string {
+  const budget = maxBytes - fixedBytes;
+  const size = (s: string): number => Buffer.byteLength(JSON.stringify(s));
+  if (size(line) <= budget) return line;
   let out = line;
-  while (out.length > 0 && Buffer.byteLength(JSON.stringify(out)) > budget) out = out.slice(0, Math.floor(out.length * 0.8));
-  return out;
+  while (out.length > 0 && size(`${out}…`) > budget) out = out.slice(0, Math.floor(out.length * 0.8));
+  return /[\uD800-\uDBFF]$/.test(out) ? `${out.slice(0, -1)}…` : `${out}…`;
 }
 
 export const opsLogsQuery = defineTool({
@@ -60,7 +61,7 @@ export const opsLogsQuery = defineTool({
     const rest = found.filter((e) => !(e.ns === cursorNs && skip-- > 0));
     const page = rest.slice(0, args.limit);
     const fixed = Buffer.byteLength(JSON.stringify({ summary: "x".repeat(240), items: [{ ts: isoNs(0n), server: args.server ?? "", service: args.service ?? "", level: "critical", line: "" }], truncated: true, next_cursor: "x".repeat(120), window: { from: isoNs(0n), to: isoNs(0n) }, scope: { server: args.server, stack: args.stack, service: args.service } }));
-    const items: Item[] = page.map((e, i) => ({ ts: isoNs(e.ns), server: e.server, service: e.service, level: e.level, line: i === 0 ? fitFirstLine(cleanLine(e.line), fixed) : cleanLine(e.line) }));
+    const items: Item[] = page.map((e, i) => ({ ts: isoNs(e.ns), server: e.server, service: e.service, level: e.level, line: i === 0 ? fitFirstLine(cleanLine(e.line), fixed, ctx.maxBytes ?? DEFAULT_MAX_BYTES) : cleanLine(e.line) }));
     return {
       summary: `${items.length} line${items.length === 1 ? "" : "s"}${window.clamped ? " (window capped at 24h)" : ""}`,
       items,

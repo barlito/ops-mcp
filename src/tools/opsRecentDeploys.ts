@@ -25,15 +25,17 @@ const shortImage = (image: ImageRef): string => imageLabel({ ...image, name: sho
 const shortDigest = (digest: string): string => digest.replace(/^sha256:/, "").slice(0, 12);
 
 const TOUCHED = "touched by the stack deploy, image unchanged";
+const UNKNOWN_PREVIOUS = "redeployed; previous version not in task history";
 
 // Swarm's PreviousSpec is unreliable for some services (workers): the task history tells which image ran before the
-// current one and since when the current one runs (oldest task of the run of current-image tasks).
-function fromTasks(tasks: TaskInfo[], current: string): { previous: ImageRef; since: string } | false {
+// current one and since when the current one runs (oldest task of the run of current-image tasks). Without an older
+// task of another image, `previous` is absent: `since` is then the oldest known task of the current image.
+function fromTasks(tasks: TaskInfo[], current: string): { previous?: ImageRef; since: string } | false {
   const list = tasks.filter((t) => t.image !== undefined);
   const first = list.findIndex((t) => t.image === current);
   if (first < 0) return false;
   const prev = list.findIndex((t, i) => i > first && t.image !== current);
-  if (prev < 0) return false;
+  if (prev < 0) return { since: list.filter((t) => t.image === current).reduce((a, t) => (timeOf(t.created_at) < timeOf(a) ? t.created_at : a), list[first]!.created_at) };
   return { previous: parseImage(list[prev]!.image), since: list[prev - 1]!.created_at };
 }
 
@@ -130,9 +132,12 @@ export const opsRecentDeploys = defineTool({
       // an image that changed long ago and a service only touched since is a touch.
       const recent = found !== undefined && found !== false && (timeOf(found.since) >= window.from.getTime() || timeOf(spec.updated_at) - timeOf(found.since) <= TOUCH_MS * 5);
       const history = recent ? found : undefined;
+      // The current image's first known task is recent and no older task exists: redeployed, previous version unknown
+      // (Swarm's PreviousSpec is not trusted, the task history was pruned).
+      const unknownPrevious = history !== undefined && history.previous === undefined;
       // Confirmed by the tasks: nothing changed inside the window.
       const confirmedSame = tasks !== undefined && !recent;
-      const update = history ? { ...spec, previous_image: history.previous } : confirmedSame && !spec.update_status ? { ...spec, previous_image: spec.image } : spec;
+      const update = history?.previous ? { ...spec, previous_image: history.previous } : unknownPrevious ? { ...spec, previous_image: undefined } : confirmedSame && !spec.update_status ? { ...spec, previous_image: spec.image } : spec;
       const status = update.update_status;
       const completed = status?.completed_at ? timeOf(status.completed_at) : undefined;
       // Swarm touches services without deploying them: a rollout completed inside the window is the deploy (at = completion),
@@ -160,6 +165,7 @@ export const opsRecentDeploys = defineTool({
         ...(newDigest ? { image_change: `same tag, new image (digest ${shortDigest(before!)} → ${shortDigest(after!)})` } : oneSided ? { image_change: "same tag, digest unknown on one side" } : {}),
         ...(status && sameTag && !newDigest && !oneSided ? { same_version: true as const } : {}),
         ...(!status && !untouched && confirmedSame ? { note: TOUCHED } : {}),
+        ...(unknownPrevious ? { note: UNKNOWN_PREVIOUS } : {}),
       };
       const facts = {
         images: [update.image, ...(update.failed_image ? [update.failed_image] : [])],

@@ -28,7 +28,7 @@ const ItemSchema = z.object({
 type Item = z.infer<typeof ItemSchema>;
 
 // Updates looked up per call, in batches; the rest of the window is only counted.
-const MAX_LOOKUPS = 60;
+const MAX_LOOKUPS = 150;
 const BATCH = 10;
 // A service Swarm touched this long after its update completed was not necessarily deployed again.
 const TOUCH_MS = 60_000;
@@ -50,6 +50,8 @@ interface Looked {
   service: ServiceSummary;
   // Same image as before and no update state: nothing visibly changed.
   unchanged: boolean;
+  // When GitHub deployments are matched: the completion for a service only touched since.
+  matchAt: number;
   repo?: string;
   matchTags: string[];
   reachedTags: string[];
@@ -69,7 +71,7 @@ export const opsRecentDeploys = defineTool({
     const { ok, failed } = await fanOut(ctx, resolveServers(ctx.registry, args.server), (source) => source.listServices({}, { signal: ctx.signal }));
     const inWindow = (updatedAt: string): boolean => timeOf(updatedAt) >= window.from.getTime() && timeOf(updatedAt) <= window.to.getTime();
     const candidates = ok
-      .flatMap(({ server, value }) => value.filter((s) => inWindow(s.updated_at)).map((s) => ({ server, service: s })))
+      .flatMap(({ server, value }) => value.filter((s) => timeOf(s.updated_at) >= window.from.getTime()).map((s) => ({ server, service: s })))
       .sort((a, b) => timeOf(b.service.updated_at) - timeOf(a.service.updated_at) || a.server.slug.localeCompare(b.server.slug) || a.service.name.localeCompare(b.service.name));
     const lookup = async ({ server, service }: (typeof candidates)[number]): Promise<Looked> => {
       const update = await ctx.cluster(server).serviceUpdateHistory(service.id, { signal: ctx.signal });
@@ -94,7 +96,7 @@ export const opsRecentDeploys = defineTool({
       const tag = (t?: string): string[] => (t ? [t] : []);
       const matchTags = [...tag(update.image.tag), ...tag(update.failed_image?.tag)];
       const unchanged = untouched || (!status && update.previous_image !== undefined && JSON.stringify(update.previous_image) === JSON.stringify(update.image));
-      return { item, server, service, unchanged, repo: resolveRepo(service, ctx.registry), matchTags, reachedTags: [...matchTags, ...tag(update.previous_image?.tag)] };
+      return { item, server, service, unchanged, matchAt: untouched ? completed! : timeOf(item.at), repo: resolveRepo(service, ctx.registry), matchTags, reachedTags: [...matchTags, ...tag(update.previous_image?.tag)] };
     };
     // Looks the candidates up newest first in batches (up to MAX_LOOKUPS), stopping when a whole batch fails.
     const looked: Looked[] = [];
@@ -114,6 +116,10 @@ export const opsRecentDeploys = defineTool({
       stopped = broken === batch.length;
     }
     const notLooked = candidates.length - attempted;
+    // The real instant of an update is its `at`, not Swarm's updated_at (a later touch moves that one).
+    const lookedAll = [...looked];
+    looked.splice(0, looked.length, ...looked.filter((l) => inWindow(l.item.at)));
+    const updateCount = looked.length + lookupFailures + notLooked;
     const keyOf = (i: { server: string; service?: string }): string => `${i.server}/${i.service}`;
     const links = new Map<string, NonNullable<Item["github"]>>();
     const matched = new Set<number>();
@@ -160,13 +166,13 @@ export const opsRecentDeploys = defineTool({
         for (const t of tags) set.add(bareTag(t));
         reached.set(repo, set);
       };
-      const byKey = new Map(looked.map((l) => [`${l.server.slug}/${l.service.name}`, l]));
+      const byKey = new Map(lookedAll.map((l) => [`${l.server.slug}/${l.service.name}`, l]));
       for (const { server, service: s } of candidates) {
         const l = byKey.get(`${server.slug}/${s.name}`);
         const repo = l ? l.repo : resolveRepo(s, ctx.registry);
         const tags = l ? l.matchTags : s.image.tag ? [s.image.tag] : [];
         markReached(repo, l ? l.reachedTags : tags);
-        const facts: SwarmFacts = { at: timeOf(l ? l.item.at : s.updated_at), tags };
+        const facts: SwarmFacts = { at: l ? l.matchAt : timeOf(s.updated_at), tags };
         const d = repo === undefined ? undefined : matchDeployment(facts, byRepo.get(repo) ?? []);
         if (!d) continue;
         matched.add(d.id);
@@ -200,10 +206,10 @@ export const opsRecentDeploys = defineTool({
     const failedDeploys = githubOnly.filter((i) => FAILED_STATUSES.has(i.github?.status ?? "")).length;
     const cut = [
       overLimit ? `${overLimit} more updates over limit, narrow since/until` : "",
-      notLooked ? `${notLooked} updates not looked up (max ${MAX_LOOKUPS}), narrow since/until` : "",
+      notLooked ? `${notLooked} updates not looked up (max ${MAX_LOOKUPS}), use server= or since` : "",
     ].filter(Boolean);
     return {
-      summary: `${candidates.length} service update${candidates.length === 1 ? "" : "s"} in the window${hidden ? ` (${hidden} unchanged hidden: same image or only touched)` : ""}${cut.length ? `; ${cut.join("; ")}` : ""}${githubOnly.length ? `, ${githubOnly.length} GitHub deployment${githubOnly.length === 1 ? "" : "s"} without a matching Swarm update${failedDeploys ? ` (${failedDeploys} failed)` : ""}${omittedGithub ? `, ${omittedGithub} more not listed` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed${stopped ? ", stopped" : ""}` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
+      summary: `${updateCount} service update${updateCount === 1 ? "" : "s"} in the window${hidden ? ` (${hidden} unchanged hidden: same image or only touched)` : ""}${cut.length ? `; ${cut.join("; ")}` : ""}${githubOnly.length ? `, ${githubOnly.length} GitHub deployment${githubOnly.length === 1 ? "" : "s"} without a matching Swarm update${failedDeploys ? ` (${failedDeploys} failed)` : ""}${omittedGithub ? `, ${omittedGithub} more not listed` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed${stopped ? ", stopped" : ""}` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
       items: [...swarm, ...githubOnly],
       truncated: overLimit > 0 || notLooked > 0 || omittedGithub > 0,
       window,

@@ -462,10 +462,10 @@ test("the audited query is redacted before it is truncated", async () => {
   assert.match(q, /REDACTED GitHub token/);
 });
 
-test("a long summary is cut at a word boundary with an ellipsis, within 240 bytes", () => {
+test("a long summary is cut at a word boundary with an ellipsis, within 480 bytes", () => {
   const long = Array.from({ length: 80 }, (_, i) => `word${i}`).join(" ");
   const b = buildResult({ summary: long, items: [] }, win, {}, DEFAULT_MAX_BYTES);
-  assert.ok(Buffer.byteLength(b.envelope.summary) <= 240);
+  assert.ok(Buffer.byteLength(b.envelope.summary) <= 480);
   assert.ok(b.envelope.summary.endsWith("…"));
   assert.match(b.envelope.summary, /word\d+…$/);
   assert.ok(long.startsWith(b.envelope.summary.slice(0, -1)));
@@ -473,10 +473,25 @@ test("a long summary is cut at a word boundary with an ellipsis, within 240 byte
 });
 
 test("cutSummary on multi-byte text and on text without any space", () => {
-  const accents = `${"é".repeat(60)} ${"ü".repeat(60)} ${"ß".repeat(60)}`;
+  const accents = `${"é".repeat(150)} ${"ü".repeat(150)} ${"ß".repeat(150)}`;
   const a = buildResult({ summary: accents, items: [] }, win, {}, DEFAULT_MAX_BYTES);
-  assert.ok(Buffer.byteLength(a.envelope.summary) <= 240 && a.envelope.summary.endsWith("…") && !a.envelope.summary.includes("�"));
+  assert.ok(Buffer.byteLength(a.envelope.summary) <= 480 && a.envelope.summary.endsWith("…") && !a.envelope.summary.includes("�"));
   const none = buildResult({ summary: "x".repeat(1000), items: [] }, win, {}, DEFAULT_MAX_BYTES);
-  assert.equal(Buffer.byteLength(none.envelope.summary), 240);
+  assert.equal(Buffer.byteLength(none.envelope.summary), 480);
   assert.ok(none.envelope.summary.endsWith("x…"));
+});
+
+test("a cut says to use next_cursor when there is one, and a 0-item envelope with a 300-char cursor still fits 1 KB", () => {
+  const name = "n".repeat(128);
+  const b = buildResult({ summary: "é".repeat(5000), items: [{ line: "x".repeat(2000) }, { line: "y" }], truncated: true, next_cursor: () => "c".repeat(300) }, win, { server: name, stack: name, service: name }, 1024);
+  assert.equal(b.envelope.items.length, 0);
+  assert.match(b.envelope.summary, /use next_cursor\)$/);
+  assert.ok(Buffer.byteLength(JSON.stringify(b.envelope)) <= 1024);
+  assert.ok(Buffer.byteLength((b.result.content[0] as { text: string }).text) <= 1024);
+});
+
+test("the cut hint mentions the window only for tools that have one", () => {
+  const items = Array.from({ length: 50 }, (_, i) => ({ line: "x".repeat(100) + i }));
+  assert.match(buildResult({ summary: "s", items }, win, {}, 2048).envelope.summary, /raise max_bytes \(up to \d+\) or narrow the window\)$/);
+  assert.match(buildResult({ summary: "s", items }, win, {}, 2048, undefined, false).envelope.summary, /raise max_bytes \(up to \d+\)\)$/);
 });

@@ -135,8 +135,8 @@ test("ops_recent_deploys lists updates in the window, newest first, with before/
     started_at: "2026-06-01T11:40:02.001Z",
     state: "rollback_completed",
     message: "rollback completed; password=[REDACTED]",
-    image: "ghcr.io/barlito/shop:1.4.2",
-    failed_image: "ghcr.io/barlito/shop:1.5.0",
+    image: "barlito/shop:1.4.2",
+    failed_image: "barlito/shop:1.5.0",
   });
   const one = await call("ops_recent_deploys", { since: "30d", limit: 1 });
   assert.deepEqual([items(one).length, one.structuredContent?.truncated], [1, true]);
@@ -276,4 +276,12 @@ test("ops_overview lists failed tasks newest update first, whatever order the so
   });
   const failed = items(await call("ops_overview", { server: "ovh-prod-1" }))[0]?.swarm.failed_tasks as Array<{ service: string }>;
   assert.deepEqual(failed.map((t) => t.service), ["new", "mid", "old"]);
+});
+
+test("ops_overview puts the alert state and the degraded services first in the summary", async () => {
+  const section = (name: OverviewSection<unknown>["name"]): OverviewSection<unknown> => ({ name, partSchema: z.unknown(), collect: async () => new Map([["ovh-prod-1", { error: "x" }]]), summarize: () => `${name}: line` });
+  const { call } = await connect([overviewTool([section("logs"), section("metrics"), section("swarm"), section("alerts")])], { registry: stubRegistry(stub.url), cluster: createClusterSource });
+  const r = await call("ops_overview", { server: "ovh-prod-1" });
+  assert.ok(!r.isError, JSON.stringify(r.content));
+  assert.equal(r.structuredContent?.summary, "alerts: line; swarm: line; logs: line; metrics: line; 1 server");
 });

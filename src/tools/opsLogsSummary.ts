@@ -67,7 +67,7 @@ export const opsLogsSummary = defineTool({
     }));
     const total = counts.reduce((n, r) => n + r.count, 0);
     const services = new Set(counts.map((r) => `${r.server}/${r.service}`)).size;
-    const notes = [window.clamped ? "window capped at 7d" : "", sampleWindow.clamped ? "patterns from the last 24h" : ""].filter(Boolean);
+    const notes = [window.clamped ? "window capped at 7d" : "", sampleWindow.clamped ? "patterns from the last 24h" : "", groups.skipped > 0 ? `patterns sampled: ${groups.skipped} lines skipped (time budget)` : ""].filter(Boolean);
     return {
       summary: `${total} line${total === 1 ? "" : "s"} at ${args.level_min}+ across ${services} service${services === 1 ? "" : "s"}, ${patterns.length} pattern${patterns.length === 1 ? "" : "s"}${notes.length ? ` (${notes.join(", ")})` : ""}`,
       items: [...patterns, ...counts.slice(0, MAX_COUNT_ROWS)],

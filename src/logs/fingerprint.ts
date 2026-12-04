@@ -1,24 +1,18 @@
+import { createHash } from "node:crypto";
 import { redactAll } from "../platform/redact/secrets";
 
 export const MAX_LINE_CHARS = 400;
-const REDACT_INPUT_CHARS = 4000;
+// Redaction runs on this much raw text before anything is shortened, so a secret is only ever cut after being masked.
+const RAW_PREFIX_CHARS = 16 * 1024;
+// A secret cut by the raw prefix may be only half masked: the end of the prefix is never shown.
+const SAFETY_MARGIN = 512;
 
-// Redacts first, then truncates, so a secret is never cut in half; the pre-slice bounds regex work.
+const safeEnd = (text: string, end: number): number => (/[\uD800-\uDBFF]/.test(text[end - 1] ?? "") ? end - 1 : end);
+
 export function cleanLine(line: string, max = MAX_LINE_CHARS): string {
-  const out = redactAll(line.slice(0, REDACT_INPUT_CHARS));
-  return out.length > max ? `${out.slice(0, max - 1)}…` : out;
-}
-
-const SAFETY_MARGIN = 256;
-const OVERSIZED = "[line too long, not shown]";
-
-// Like cleanLine for a line that is fingerprinted: past the redaction bound the line is cut raw at a whitespace
-// well before it, so a secret straddling the bound is never half-redacted and shown.
-export function cleanForPattern(line: string): string {
-  if (line.length <= REDACT_INPUT_CHARS) return redactAll(line);
-  const head = line.slice(0, REDACT_INPUT_CHARS - SAFETY_MARGIN);
-  const cut = head.search(/\s\S*$/);
-  return cut > 0 ? `${redactAll(head.slice(0, cut))} …` : OVERSIZED;
+  let out = redactAll(line.slice(0, RAW_PREFIX_CHARS));
+  if (line.length > RAW_PREFIX_CHARS) out = out.slice(0, safeEnd(out, Math.max(0, out.length - SAFETY_MARGIN)));
+  return out.length > max ? `${out.slice(0, safeEnd(out, max - 1))}…` : out;
 }
 
 const MONTH = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
@@ -41,8 +35,10 @@ const RULES: [RegExp, string | ((m: string) => string)][] = [
   [/(?<![\w:])(?=[0-9a-f:]*(?:::|(?:[0-9a-f]{1,4}:){7}))(?=[0-9a-f:]*[0-9a-f])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{1,4}|(?<=::))(?!\w|:[\w:])/gi, "<ip>"],
   [new RegExp(DURATION, "g"), "<dur>"],
   [/\b(?:0x)?[0-9a-f]{8,}\b/gi, "<hex>"],
+  // A token quoted with escaped quotes (\"bob\") first, so the quotes never pair up with the next ones.
+  [/\\"[^"\\\s]{0,512}\\"/g, "<qstr>"],
   // Quoted tokens without whitespace; a quoted message keeps its words. Whole strings are matched so quotes never pair up wrongly.
-  [/"(?:[^"\\\n]|\\.)*"/g, (m) => (/\s/.test(m) ? m : '"<str>"')],
+  [/"(?:[^"\\\n]|\\.){0,512}"/g, (m) => (/\s/.test(m) ? m : '"<str>"')],
   [/(?<![\d.])\d+(?:\.\d+)*/g, "<n>"],
 ];
 
@@ -66,7 +62,7 @@ export interface PatternGroup {
   service: string;
   level: string;
   pattern: string;
-  // Full fingerprint, what groups and compares; `pattern` is its shortened display form.
+  // Hash of the full fingerprint, what groups and compares; `pattern` is its shortened display form.
   key: string;
   count: number;
   first: bigint;
@@ -86,16 +82,28 @@ export function shorten(text: string, max: number): string {
   return `${text.slice(0, head)}…${text.slice(tail)}`;
 }
 
+const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 32);
+// Fingerprinting is linear but a flood of very long lines is not free: past the budget the rest is skipped.
+const GROUP_BUDGET_MS = 1500;
+
+export type PatternGroups = PatternGroup[] & { skipped: number };
+
 // One group per (server, service, level, pattern); the example is the most recent redacted line.
-export function groupPatterns(entries: LogEntry[], exampleChars = PATTERN_CHARS): PatternGroup[] {
+export function groupPatterns(entries: LogEntry[], exampleChars = PATTERN_CHARS, budgetMs = GROUP_BUDGET_MS): PatternGroups {
   const groups = new Map<string, PatternGroup>();
-  for (const e of entries) {
-    const clean = cleanForPattern(e.line);
+  const started = performance.now();
+  let skipped = 0;
+  for (const [i, e] of entries.entries()) {
+    if (i % 16 === 0 && performance.now() - started > budgetMs) {
+      skipped = entries.length - i;
+      break;
+    }
+    const clean = cleanLine(e.line, Infinity);
     const full = fingerprint(clean);
-    const key = [e.server, e.service, e.level, full].join("\u0000");
+    const key = [e.server, e.service, e.level, hashOf(full)].join("\u0000");
     const g = groups.get(key);
     if (!g) {
-      groups.set(key, { server: e.server, service: e.service, level: e.level, pattern: shorten(full, PATTERN_CHARS), key: full, count: 1, first: e.ns, last: e.ns, example: shorten(clean, exampleChars) });
+      groups.set(key, { server: e.server, service: e.service, level: e.level, pattern: shorten(full, PATTERN_CHARS), key: hashOf(full), count: 1, first: e.ns, last: e.ns, example: shorten(clean, exampleChars) });
     } else {
       g.count++;
       if (e.ns < g.first) g.first = e.ns;
@@ -105,5 +113,5 @@ export function groupPatterns(entries: LogEntry[], exampleChars = PATTERN_CHARS)
       }
     }
   }
-  return [...groups.values()];
+  return Object.assign([...groups.values()], { skipped });
 }

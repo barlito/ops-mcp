@@ -107,33 +107,62 @@ test("groupPatterns keeps the cause at the end of a long line in the pattern and
   assert.ok(g!.example.length <= 160 && g!.example.endsWith("no space left on device"));
 });
 
-test("a secret straddling the 4000 character redaction bound never reaches a pattern or an example", () => {
-  const secrets: Array<[string, string, string]> = [
-    ["github token", `token ghp_${"a1b2".repeat(9)} end`, "ghp_a"],
-    ["dsn", "dsn postgres://app:hunter2pass@db:5432/app end", "hunter2"],
-    ["json password", '{"user":"bob","password":"hunter2pass","x":1}', "hunter2"],
-    ["jwt", "auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end", "eyJhbGci"],
-  ];
-  for (const [name, secret, marker] of secrets) {
-    for (let offset = 3400; offset <= 4200; offset += 1) {
-      const filler = "word ".repeat(Math.ceil(offset / 5)).slice(0, offset);
-      const entry: LogEntry = { ns: 1n, server: "s", service: "x", level: "error", line: `${filler}${secret} ${"tail ".repeat(100)}` };
-      const [g] = groupPatterns([entry], 4000);
-      assert.ok(!g!.pattern.includes(marker) && !g!.example.includes(marker), `${name} at ${offset}`);
+// Built at run time: no secret-shaped literal in the repository.
+const jwt = [["eyJ", "hbGciOiJIUzI1NiJ9"], ["eyJ", "zdWIiOiIxMjM0In0"], ["c2ln", "bmF0dXJl"]].map((p) => p.join("")).join(".");
+const SECRETS: Array<[string, string, string]> = [
+  ["github token", `token ghp_${"a1b2".repeat(9)} end`, "ghp_a"],
+  ["jwt", `auth ${jwt} end`, "eyJhbGci"],
+  ["dsn", "dsn postgres://app:hunter2pass@db:5432/app end", "hunter2"],
+  ["bearer", "Authorization: Bearer abcdefgh12345678abcdefgh end", "abcdefgh12"],
+  ["basic", "Authorization: Basic dXNlcjpwYXNzd29yZA== end", "dXNlcj"],
+  ["cookie", "Cookie: sid=hunter2cookie; other=1", "hunter2"],
+  ["x-api-key", "x-api-key: hunter2apikey end", "hunter2"],
+  ["double quoted words", 'password="hunter2 multi word secret" end', "hunter2"],
+  ["single quoted words", "secret='hunter2 multi word secret' end", "hunter2"],
+  ["json", '{"user":"bob","password":"hunter2 with spaces","x":1}', "hunter2"],
+  ["escaped quotes", 'password="hunter2 \\"quoted\\" more words" end', "hunter2"],
+  ["emoji", 'token="hunter2 \u{1F600} secret words" end', "hunter2"],
+];
+
+test("no secret survives the raw prefix bounds, around 4 KB and around 16 KB, in patterns, examples and cleaned lines", () => {
+  for (const [name, secret, marker] of SECRETS) {
+    for (const [from, to] of [[3500, 4500], [16384 - 600, 16384 + 600]] as const) {
+      for (let offset = from; offset <= to; offset += 3) {
+        const filler = `${"word ".repeat(Math.ceil(offset / 5)).slice(0, offset - 1)} `;
+        const line = `${filler}${secret} ${"tail ".repeat(200)}`;
+        const [g] = groupPatterns([{ ns: 1n, server: "s", service: "x", level: "error", line }], 4000);
+        for (const shown of [g!.pattern, g!.example, cleanLine(line), cleanLine(line, Infinity)]) assert.ok(!shown.includes(marker), `${name} at ${offset}`);
+      }
     }
   }
 });
 
-test("an oversized line without any space shows no part of itself", () => {
-  const [g] = groupPatterns([{ ns: 1n, server: "s", service: "x", level: "error", line: `${"y".repeat(4100)}ghp_${"a1b2".repeat(9)}` }]);
-  assert.ok(!g!.example.includes("ghp_a") && !g!.pattern.includes("ghp_a"));
+test("an unclosed quoted secret (truncated line) is masked to the end of the text", () => {
+  assert.ok(!cleanLine('start password="hunter2 multi word secret and the rest').includes("hunter2"));
+  assert.ok(!cleanLine("start secret='hunter2 multi word").includes("hunter2"));
+  assert.ok(!cleanLine('{"password":"hunter2 and more').includes("hunter2"));
+});
+
+test("escaped-quote tokens merge into one pattern", () => {
+  const line = (u: string) => `login failed for \\"${u}\\" from 10.0.0.1: denied`;
+  assert.equal(fingerprint(line("bob")), fingerprint(line("carol")));
+  assert.equal(fingerprint(line("bob")), "login failed for <qstr> from <ip>: denied");
+});
+
+test("hostile long lines stay within a bounded time", () => {
+  const hostile = [`"${"\\\"".repeat(8000)}`, `${"a:".repeat(8000)}`, `${'x="'.repeat(5000)}`, "/".repeat(16000), `${"1m".repeat(8000)}`];
+  const entries = Array.from({ length: 5000 }, (_, i) => ({ ns: BigInt(i), server: "s", service: "x", level: "error", line: hostile[i % hostile.length]! }));
+  const t = performance.now();
+  const groups = groupPatterns(entries);
+  assert.ok(performance.now() - t < 4000, `took ${performance.now() - t} ms`);
+  assert.ok(groups.skipped >= 0);
 });
 
 test("grouping uses the full fingerprint: lines differing only after the display cut stay apart", () => {
   const e = (ns: bigint, cause: string): LogEntry => ({ ns, server: "s", service: "x", level: "error", line: `${"context ".repeat(40)}failed: ${cause}` });
   const groups = groupPatterns([e(1n, "disk full"), e(2n, "disk full"), e(3n, "permission denied")]);
   assert.equal(groups.length, 2);
-  assert.ok(groups.every((g) => g.key.length > g.pattern.length));
+  assert.ok(groups.every((g) => /^[0-9a-f]{32}$/.test(g.key)));
 });
 
 test("quoted values with spaces do not shift the pairing of later quotes", () => {

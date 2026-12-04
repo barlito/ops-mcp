@@ -111,6 +111,16 @@ test("redactSecrets: colon pairs, uppercase prefixes, api keys, Token scheme and
   assert.equal(redactSecrets("tokens=5 passwordless login mypassword=1"), "tokens=5 passwordless login mypassword=1");
 });
 
+test("a quoted value with spaces is masked whole, even when its closing quote is missing", () => {
+  assert.equal(redactSecrets('password="hunter2 two words" ok'), 'password=[REDACTED] ok');
+  assert.equal(redactSecrets("secret='a b c' ok"), "secret=[REDACTED] ok");
+  assert.equal(redactSecrets('password="hunter2 \\"inner\\" words" ok'), 'password=[REDACTED] ok');
+  assert.equal(redactSecrets('start password="hunter2 two words and the rest'), "start password=[REDACTED]");
+  assert.equal(redactSecrets("start key='hunter2 two words"), "start key=[REDACTED]");
+  assert.equal(redactSecrets('{"password":"hunter2 two words'), '{"password":"[REDACTED]"');
+  assert.equal(redactSecrets('{"password":"a \\"b\\" c","x":1}'), '{"password":"[REDACTED]","x":1}');
+});
+
 test("redaction stays linear on 64 KB adversarial inputs", () => {
   const n = 64 * 1024;
   const inputs = [
@@ -130,6 +140,9 @@ test("redaction stays linear on 64 KB adversarial inputs", () => {
     "DB_PASS_pass".repeat(n / 12),
     "session=".repeat(n / 8),
     "x".repeat(n),
+    "password='".repeat(n / 10),
+    'password="\\'.repeat(n / 11),
+    `password="${"\\\"".repeat(n / 2)}`,
   ];
   // Best of three: the first pass pays for regex compilation and a busy CI box.
   const runs = [0, 1, 2].map(() => {

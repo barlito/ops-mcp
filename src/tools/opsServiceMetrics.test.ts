@@ -241,3 +241,11 @@ test("a failed coverage probe is never taken as covered: the notes say coverage 
   assert.match(r.structuredContent?.summary as string, /; coverage unknown$/);
   assert.ok(items.filter((i) => i.last === null).every((i) => /coverage unknown/.test(i.note ?? "") && !/no Traefik traffic|no data/.test(i.note ?? "")));
 });
+
+test("a series counts as born only when it was not seen for a long lookback and starts small", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
+  await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "30m" });
+  const total = seen.find((q) => q.startsWith("(((sum(increase(traefik_service_requests_total{"))!;
+  assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21600s\] offset 1800s\)/);
+});

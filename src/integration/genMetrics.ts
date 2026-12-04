@@ -51,6 +51,8 @@ series("container_start_time_seconds", container("ovh-prod-1", "restarty_web", "
 const born = { ...base("ovh-prod-1"), service: "born@swarm", method: "GET" };
 series("traefik_service_requests_total", { ...born, code: "200" }, (t) => 100 + (t - start) / STEP);
 series("traefik_service_requests_total", { ...born, code: "500" }, () => 1, (t) => t >= nowTs - 20 * 60);
+// A counter at ~50 000 that vanished for 65 minutes before a 30 minute window and comes back: it is not a new series.
+series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "gappy@swarm", method: "GET", code: "200" }, (t) => 50000 + Math.floor(Math.max(0, t - (nowTs - 30 * 60)) / 600), (t) => t < nowTs - 95 * 60 || t >= nowTs - 30 * 60);
 // A restart that creates a new series (new container id): one start inside the last hour.
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x1"), () => nowTs - 3 * 3600, (t) => t < nowTs - 30 * 60);
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x2"), () => nowTs - 30 * 60, (t) => t >= nowTs - 30 * 60);

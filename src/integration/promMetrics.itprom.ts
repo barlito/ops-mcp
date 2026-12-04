@@ -60,6 +60,12 @@ test("a 5xx series born inside the window is counted: its first value is not los
   assert.ok((m.get("traefik_requests_total")?.last ?? 0) > 100);
 });
 
+test("a counter that returns after a scrape gap is not a new series: 50 000 is not added to the total", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "gappy", since: "30m" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  near(m.get("traefik_requests_total")?.last, 3, 1, "increase of the returning counter");
+});
+
 test("a restart that creates a new series counts as one start", async () => {
   const { call } = await connect(tools, { prom, now });
   const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "swarmy_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));

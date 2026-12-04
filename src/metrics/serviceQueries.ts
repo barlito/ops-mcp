@@ -36,9 +36,13 @@ export const rateRange = (step: number, scrape = 15): string => `${Math.max(step
 export const p95Query = (buckets: string): string => `clamp_min(histogram_quantile(0.95, sum by (le) (${buckets})), ${FIRST_BUCKET_S})`;
 
 // Increase of a counter over the window including series born inside it: Traefik creates code="500" at 1, and increase()
-// never sees the first value of a series. The born ones are those with no sample in the span before the window.
+// never sees the first value of a series. A series is born when it starts small (<= 10) and had no sample in a lookback
+// before the window (at least 6 h, whatever the window): one that returns after a scrape gap is not new.
+const BORN_MAX_FIRST_VALUE = 10;
+const MIN_LOOKBACK_SECONDS = 6 * 3600;
 export function increaseWithBirths(x: string, span: string): string {
-  const born = `sum(min_over_time(${x}[${span}]) unless ignoring(__name__) last_over_time(${x}[${span}] offset ${span}))`;
+  const lookback = `${Math.max(Number.parseInt(span, 10), MIN_LOOKBACK_SECONDS)}s`;
+  const born = `sum((min_over_time(${x}[${span}]) <= ${BORN_MAX_FIRST_VALUE}) unless ignoring(__name__) last_over_time(${x}[${lookback}] offset ${span}))`;
   return `((sum(increase(${x}[${span}])) or vector(0)) + (${born} or vector(0)))`;
 }
 

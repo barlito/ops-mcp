@@ -5,9 +5,9 @@ import { countLines } from "../logs/count";
 import { SAMPLE_LINES } from "../logs/fetch";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
-import { eq } from "../metrics/labels";
-import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly, traefikScope } from "../metrics/serviceQueries";
+import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
 import { redactAll } from "../platform/redact/secrets";
+import { resolveTraefikNames } from "./traefikNames";
 import { ToolError, type TimeWindow, defineTool, envelopeSchema, nameParam, parseInstant, resolveServers, scopeShape } from "./contract";
 
 const MINUTE_MS = 60_000;
@@ -16,6 +16,8 @@ const MAX_WINDOW_MS = 120 * MINUTE_MS;
 const MIN_WINDOW_MS = MINUTE_MS;
 // A Swarm update this close after the GitHub deployment is the rollout of that deployment.
 const ROLLOUT_MS = 30 * MINUTE_MS;
+// A ts a few seconds after the rollout completed still means that rollout.
+const SNAP_TOLERANCE_MS = 5_000;
 // Loki allows 4 concurrent queries: leave half of them to the other tools.
 const LOKI_CONCURRENCY = 2;
 const TOP_PATTERNS = 3;
@@ -113,11 +115,16 @@ export const opsDeployImpact = defineTool({
     } else {
       instant = parseInstant(args.ts!, "ts").getTime();
       // A ts inside the current rollout (e.g. its end, as `at` of ops_recent_deploys) is moved to the rollout start.
-      const startedAt = service.update_status?.started_at ? timeOf(service.update_status.started_at) : undefined;
-      const endedAt = service.update_status?.completed_at ? timeOf(service.update_status.completed_at) : ctx.now().getTime();
-      if (startedAt !== undefined && instant > startedAt && instant <= endedAt) {
-        instant = startedAt;
-        movedToStart = true;
+      // Not for a rollback: its start is not the deploy being examined.
+      const status = service.update_status;
+      const startedAt = status?.started_at ? timeOf(status.started_at) : undefined;
+      if (startedAt !== undefined && !rollbackState) {
+        const inProgress = status!.state === "updating";
+        const end = status!.completed_at ? timeOf(status!.completed_at) : inProgress ? ctx.now().getTime() : status!.state.endsWith("paused") ? Math.min(timeOf(service.updated_at), startedAt + ROLLOUT_MS) : startedAt;
+        if (instant > startedAt && instant <= end + SNAP_TOLERANCE_MS) {
+          instant = startedAt;
+          movedToStart = true;
+        }
       }
       const related = Math.abs(swarmAt - instant) <= ROLLOUT_MS;
       rolledBack = related && rollbackState;
@@ -135,7 +142,7 @@ export const opsDeployImpact = defineTool({
     const loki = withConcurrency(withSignal(ctx.loki, ctx.signal), LOKI_CONCURRENCY);
     const scope = { server: args.server, service: args.service };
     const prom = (promql: string, w: TimeWindow): Promise<number | null> => ctx.prom.query(promql, w.to, { signal: ctx.signal }).then((s) => s[0]?.value ?? null);
-    const { matcher, stack } = traefikScope(args.server, args.service, service.traefik_services);
+    const { matcher, stack, names, sharedWith, guessed } = await resolveTraefikNames(ctx, server!, args.service, service);
     const requests = requestsSeries(matcher);
     const increase = (w: TimeWindow, selectorExtra = ""): string => `sum(increase(traefik_service_requests_total{${matcher}${selectorExtra}}[${spanSeconds(w)}s]))`;
     const errorRate = (w: TimeWindow): string => `100 * (${increase(w, ',code=~"5.."')} or (${increase(w)} * 0)) / ${increase(w)}`;
@@ -168,9 +175,17 @@ export const opsDeployImpact = defineTool({
       ),
     ]);
 
-    const shared = stackLevelOnly(stack, matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []))) ? `Traefik service ${matched.map((s) => s.labels.service).join(", ")} is shared by the whole stack` : undefined;
-    const traffic = (r: [Reading, Reading]): string | undefined =>
-      r[0].value !== null && r[1].value !== null ? shared : r[0].value === null && r[1].value === null ? "no Traefik traffic for this service name" : `no Traefik traffic ${r[0].value === null ? "before" : "after"} the deploy`;
+    const shared = [
+      stackLevelOnly(stack, matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []))) ? `Traefik service ${matched.map((s) => s.labels.service).join(", ")} is shared by the whole stack` : "",
+      sharedWith.length ? `Traefik service names also declared by ${sharedWith.join(", ")}` : "",
+      guessed ? "Traefik names guessed" : "",
+    ].filter(Boolean).join("; ") || undefined;
+    // "No traffic" only when the query answered empty; a failed query already carries its own note.
+    const traffic = (r: [Reading, Reading]): string | undefined => {
+      const empty = r.map((x) => x.value === null && !x.note);
+      const none = empty[0] && empty[1] ? `no Traefik traffic for ${names.join(", ")}` : empty[0] ? "no Traefik traffic before the deploy" : empty[1] ? "no Traefik traffic after the deploy" : undefined;
+      return [none, shared].filter(Boolean).join("; ") || undefined;
+    };
     // The rollout's own containers only fall in the after window when the instant is not past its start.
     const rolloutInAfter = swarmAt >= instant && swarmAt < after.to.getTime();
     const taskCount = (w: TimeWindow): Reading => ({ value: tasks.note ? null : tasks.list.filter((t) => inside(t.at, w)).length });
@@ -212,12 +227,11 @@ export const opsDeployImpact = defineTool({
     ].filter((p): p is string => p !== undefined);
     const notes = [
       partial ? `after-window partial: ${Math.round(span / MINUTE_MS)} of ${Math.round(length / MINUTE_MS)} min` : undefined,
-      movedToStart ? `ts inside the rollout: using its start ${new Date(instant).toISOString().slice(11, 19)}Z` : undefined,
+      movedToStart ? `ts inside the rollout: using its start ${new Date(instant).toISOString().slice(0, 19)}Z` : undefined,
       rolledBack ? `Swarm rolled back to ${service.image.tag ?? "the previous image"}` : undefined,
     ].filter((n): n is string => n !== undefined);
-    const lead = `${args.service}${version ? ` ${version}` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}`;
     return {
-      summary: `${lead}: ${parts.length ? parts.join(", ") : "no comparable data"}`,
+      summary: `${args.service}${version ? ` ${version}` : ""}: ${parts.length ? parts.join(", ") : "no comparable data"}${notes.length ? ` (${notes.join("; ")})` : ""}`,
       items: [...metrics, ...newPatterns],
       window: { from: before.from, to: after.to },
       scope,

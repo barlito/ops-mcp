@@ -205,6 +205,7 @@ const summary = (over: Partial<ServiceSummary>): ServiceSummary => ({
   running: 1,
   image: { name: "app", tag: "1" },
   labels: {},
+  traefik_services: [],
   created_at: "2026-06-01T11:00:00.000Z",
   updated_at: "2026-06-01T11:30:00.000Z",
   ...over,
@@ -252,7 +253,7 @@ test("ops_get_service looks the tasks up by the resolved service id", async () =
   const { call } = await connect([opsGetService], {
     cluster: () =>
       stubSource({
-        getService: async () => ({ ...summary({ id: "full-id-123" }), networks: [], constraints: [], ports: [], routes: [], traefik_services: [], secrets: [], configs: [] }),
+        getService: async () => ({ ...summary({ id: "full-id-123" }), networks: [], constraints: [], ports: [], routes: [], secrets: [], configs: [] }),
         listTasks: async (filter) => ((taskFilter = filter), []),
       }),
   });
@@ -266,4 +267,13 @@ test("ops_overview caps the lists it embeds and keeps their totals", async () =>
   const { call } = await connect([overviewTool([swarmSection])], { cluster: () => stubSource({ listNodes: async () => nodes, listServices: async () => many, listTasks: async () => [] }) });
   const swarm = items(await call("ops_overview", { server: "ovh-prod-1" }))[0]?.swarm;
   assert.deepEqual([swarm.degraded_total, swarm.degraded_services.length, swarm.nodes.not_ready_total, swarm.nodes.not_ready.length], [40, 10, 30, 10]);
+});
+
+test("ops_overview lists failed tasks newest update first, whatever order the source returns", async () => {
+  const task = (id: string, updated: string) => ({ id, service: id, state: "failed", desired_state: "shutdown", created_at: "2026-06-01T11:00:00.000Z", updated_at: updated });
+  const { call } = await connect([overviewTool([swarmSection])], {
+    cluster: () => stubSource({ listNodes: async () => [], listServices: async () => [], listTasks: async () => [task("old", "2026-06-01T11:10:00.000Z"), task("new", "2026-06-01T11:50:00.000Z"), task("mid", "2026-06-01T11:30:00.000Z")] }),
+  });
+  const failed = items(await call("ops_overview", { server: "ovh-prod-1" }))[0]?.swarm.failed_tasks as Array<{ service: string }>;
+  assert.deepEqual(failed.map((t) => t.service), ["new", "mid", "old"]);
 });

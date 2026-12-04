@@ -27,7 +27,9 @@ export const swarmSection: OverviewSection<SwarmPart> = {
           const source = ctx.cluster(server);
           const [nodes, services] = await Promise.all([source.listNodes({ signal: ctx.signal }), source.listServices({}, { signal: ctx.signal })]);
           const tasks = await source.listTasks({}, { signal: ctx.signal, known: { services, nodes } });
-          const failedTasks = tasks.filter((t) => FAILED_STATES.has(t.state) && timeOf(t.updated_at) >= window.from.getTime() && timeOf(t.updated_at) <= window.to.getTime());
+          const failedTasks = tasks
+            .filter((t) => FAILED_STATES.has(t.state) && timeOf(t.updated_at) >= window.from.getTime() && timeOf(t.updated_at) <= window.to.getTime())
+            .sort((a, b) => timeOf(b.updated_at) - timeOf(a.updated_at));
           const notReady = nodes.filter((n) => n.state !== "ready").map((n) => n.hostname);
           const degraded = services.filter(isDegraded);
           return [

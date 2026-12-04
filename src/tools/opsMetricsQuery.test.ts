@@ -74,3 +74,9 @@ test("series are ordered by last value then labels, whatever order Prometheus an
   assert.deepEqual(ids(a).slice(0, 4), ["hot", "warm", "s00", "s01"]);
   assert.match(a.structuredContent?.summary as string, /26 series in all/);
 });
+
+test("past 500 series the summary says the cut is among the first 500 returned and points to topk()", async () => {
+  const { call } = await connect([opsMetricsQuery], { prom: fakeProm({ queryRange: async () => many(501, 3) }) });
+  const r = await call("ops_metrics_query", { promql: "up", max_bytes: 48 * 1024 });
+  assert.match(r.structuredContent?.summary as string, /more than 500 series.*among the first 500 returned, use topk\(\)/);
+});

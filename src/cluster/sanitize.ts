@@ -186,6 +186,7 @@ export function sanitizeServiceSummary(raw: RawService, status: RawService["Serv
     running: status?.RunningTasks ?? 0,
     image: parseImage(container?.Image),
     labels,
+    traefik_services: traefikServices(raw.Spec?.Labels),
     created_at: raw.CreatedAt ?? "",
     updated_at: raw.UpdatedAt ?? "",
   };
@@ -215,7 +216,6 @@ export function sanitizeServiceDetail(raw: RawService, status?: RawService["Serv
       ...(p.PublishMode ? { mode: p.PublishMode } : {}),
     })),
     routes: traefikRoutes(raw.Spec?.Labels).slice(0, MAX_LIST),
-    traefik_services: traefikServices(raw.Spec?.Labels),
     secrets: (container?.Secrets ?? []).flatMap((s) => (s.SecretName ? [s.SecretName.slice(0, 100)] : [])).slice(0, MAX_LIST),
     configs: (container?.Configs ?? []).flatMap((c) => (c.ConfigName ? [c.ConfigName.slice(0, 100)] : [])).slice(0, MAX_LIST),
     ...(container?.Command ? { command: redactArgs(container.Command) } : {}),

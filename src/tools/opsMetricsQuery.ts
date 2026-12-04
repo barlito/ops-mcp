@@ -36,7 +36,7 @@ const formatItem = (i: Item): string =>
 
 export const opsMetricsQuery = defineTool({
   name: "ops_metrics_query",
-  description: `Raw PromQL range query over a window of at most 7 days, for what the other metric tools do not cover. At most ${MAX_SERIES} series of ${MAX_POINTS} points each, highest last value first (the summary gives the total number of series); the step is raised when needed. Any authenticated client may run any query (read-only).`,
+  description: `Raw PromQL range query over a window of at most 7 days, for what the other metric tools do not cover. At most ${MAX_SERIES} series of ${MAX_POINTS} points each, highest last value first (the summary gives the total number of series, or says when Prometheus returned more than 500: use topk()); the step is raised when needed. Any authenticated client may run any query (read-only).`,
   inputSchema,
   outputSchema: envelopeSchema(ItemSchema),
   formatItem,
@@ -46,15 +46,18 @@ export const opsMetricsQuery = defineTool({
     const requested = m ? Number(m[1]) * STEP_UNIT[m[2] as keyof typeof STEP_UNIT] : 0;
     const step = Math.max(minStepSeconds(window), requested);
     const series = await ctx.prom.queryRange(args.promql, window, step, { signal: ctx.signal, limit: FETCH_SERIES + 1 });
-    const ordered = sortSeries(series, (s) => s.labels, (s) => s.points[s.points.length - 1]?.[1]);
-    const total = `${Math.min(series.length, FETCH_SERIES)}${series.length > FETCH_SERIES ? "+" : ""}`;
+    const ordered = sortSeries(series.slice(0, FETCH_SERIES), (s) => s.labels, (s) => s.points[s.points.length - 1]?.[1]);
     const items = ordered.slice(0, MAX_SERIES).map((s): Item => {
       const values = s.points.map(([, v]) => v);
       return { labels: s.labels, ...stats(values), sparkline: sparkline(downsample(values, SPARKLINE_POINTS)), samples: s.points.slice(0, MAX_POINTS) };
     });
     const notes = [
       requested > 0 && step > requested ? `step raised from ${args.step} to ${step}s` : "",
-      series.length > MAX_SERIES ? `${total} series in all, showing the ${MAX_SERIES} with the highest last value: narrow the query` : "",
+      series.length > FETCH_SERIES
+        ? `more than ${FETCH_SERIES} series: the ${MAX_SERIES} shown have the highest last value among the first ${FETCH_SERIES} returned, use topk()`
+        : series.length > MAX_SERIES
+          ? `${series.length} series in all, showing the ${MAX_SERIES} with the highest last value: narrow the query`
+          : "",
       window.clamped ? "window clamped to 7d" : "",
     ].filter(Boolean);
     return {

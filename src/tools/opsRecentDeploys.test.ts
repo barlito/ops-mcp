@@ -17,6 +17,7 @@ const service = (name: string, tag: string, updated: string, stack = name.split(
   running: 1,
   image: { name: `barlito/${stack}`, tag },
   labels: {},
+  traefik_services: [],
   created_at: "2026-05-01T00:00:00.000Z",
   updated_at: updated,
 });

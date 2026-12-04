@@ -471,3 +471,12 @@ test("a long summary is cut at a word boundary with an ellipsis, within 240 byte
   assert.ok(long.startsWith(b.envelope.summary.slice(0, -1)));
   assert.equal(buildResult({ summary: "short one", items: [] }, win, {}, DEFAULT_MAX_BYTES).envelope.summary, "short one");
 });
+
+test("cutSummary on multi-byte text and on text without any space", () => {
+  const accents = `${"é".repeat(60)} ${"ü".repeat(60)} ${"ß".repeat(60)}`;
+  const a = buildResult({ summary: accents, items: [] }, win, {}, DEFAULT_MAX_BYTES);
+  assert.ok(Buffer.byteLength(a.envelope.summary) <= 240 && a.envelope.summary.endsWith("…") && !a.envelope.summary.includes("�"));
+  const none = buildResult({ summary: "x".repeat(1000), items: [] }, win, {}, DEFAULT_MAX_BYTES);
+  assert.equal(Buffer.byteLength(none.envelope.summary), 240);
+  assert.ok(none.envelope.summary.endsWith("x…"));
+});

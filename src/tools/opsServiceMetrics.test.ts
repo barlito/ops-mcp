@@ -71,7 +71,7 @@ test("a note says when only the stack-level Traefik service matched", async () =
   assert.match(stackLevel.find((i) => i.metric === "traefik_requests")?.note ?? "", /carapp@swarm is shared by the whole stack/);
   assert.equal(stackLevel.find((i) => i.metric === "cpu")?.note, "no data for this metric");
   const exact = await run(["carapp_php@swarm"]);
-  assert.equal(exact.find((i) => i.metric === "traefik_requests")?.note, undefined);
+  assert.equal(exact.find((i) => i.metric === "traefik_requests")?.note, "Traefik names guessed");
 });
 
 test("a stale last sample is flagged", async () => {
@@ -122,4 +122,22 @@ test("the declared Traefik service name is the matcher, the heuristics only when
     const guessed = await seenWith(failing);
     for (const q of guessed) assert.ok(q.includes(String.raw`service=~"(youl_coin_web|youl|youl\\-coin\\-web)@.+"`), q);
   }
+});
+
+test("Traefik notes name the queried services, the other services declaring them, and guessed names", async () => {
+  const sum = (name: string, traefik: string[]) => ({ id: name, name, mode: "replicated", desired: 1, running: 1, image: { name: "x" }, labels: {}, traefik_services: traefik, created_at: "", updated_at: "" });
+  const prom = fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) });
+  const run = async (traefik: string[], others: string[]) => {
+    const { call } = await connect([opsServiceMetrics], {
+      cluster: () => stubSource({ getService: (async () => ({ ...sum("youl_coin_web", traefik), networks: [] })) as never, listServices: async () => [sum("youl_coin_web", traefik), ...others.map((o) => sum(o, traefik))] }),
+      prom,
+    });
+    return (await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  };
+  const shared = await run(["youlcoin"], ["youl_coin_worker"]);
+  assert.match(shared.find((i) => i.metric === "traefik_requests")!.note!, /also declared by youl_coin_worker/);
+  const alone = await run(["youlcoin"], []);
+  assert.equal(alone.find((i) => i.metric === "traefik_requests")!.note, undefined);
+  const guessed = await run([], []);
+  assert.match(guessed.find((i) => i.metric === "traefik_requests")!.note!, /Traefik names guessed/);
 });

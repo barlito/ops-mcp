@@ -23,3 +23,9 @@ export function containerStartsQuery(server: string, service: string, window: Ti
   const started = `max_over_time(container_start_time_seconds{${eq("server", server)},${eq("service_name", service)}}[${spanSeconds(window)}s])`;
   return `count(${started} > ${Math.floor(window.from.getTime() / 1000)}) or (count(${started}) * 0)`;
 }
+
+// Traefik's default histogram has 0.1 s as its first bucket: a p95 inside it is only known to be below that.
+export const FIRST_BUCKET_S = 0.1;
+export const FIRST_BUCKET_NOTE = "below 100 ms (first histogram bucket): upper bound";
+// Interpolating inside the first bucket would invent a precise value: report its upper bound instead.
+export const p95Query = (buckets: string): string => `clamp_min(histogram_quantile(0.95, sum by (le) (${buckets})), ${FIRST_BUCKET_S})`;

@@ -151,3 +151,31 @@ test("a note says when the other services could not be listed to check name shar
   const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
   assert.match(items.find((i) => i.metric === "traefik_requests")!.note!, /could not be checked/);
 });
+
+test("a p95 at the first histogram bucket is flagged as an upper bound, and a sample is stale only beyond two scrapes plus the step", async () => {
+  const seen: string[] = [];
+  const end = 1780315200;
+  const at = (lag: number): PromSeries => ({ labels: {}, points: [[end - 600, 1], [end - lag, 2]] });
+  const run = async (lag: number) => {
+    const { call } = await connect([opsServiceMetrics], {
+      now: () => new Date(end * 1000),
+      prom: fakeProm({ queryRange: async (q) => (seen.push(q), q.includes("histogram_quantile") ? [{ labels: {}, points: [[end, 0.1]] }] : q.includes("container_cpu") ? [at(lag)] : []) }),
+    });
+    return (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "1h" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  };
+  const fresh = await run(100);
+  assert.equal(fresh.find((i) => i.metric === "cpu")!.note, undefined);
+  assert.match(fresh.find((i) => i.metric === "traefik_p95_latency")!.note!, /below 100 ms \(first histogram bucket\): upper bound/);
+  assert.ok(seen.some((q) => q.startsWith("clamp_min(histogram_quantile(0.95")));
+  assert.match((await run(7200)).find((i) => i.metric === "cpu")!.note!, /last sample is 2 h older than the end of the window/);
+});
+
+test("a service whose only Traefik service is a dummy gets no sharing note", async () => {
+  const sum = (name: string) => ({ id: name, name, mode: "replicated", desired: 1, running: 1, image: { name: "x" }, labels: {}, traefik_services: ["dummy-svc"], created_at: "", updated_at: "" });
+  const { call } = await connect([opsServiceMetrics], {
+    cluster: () => stubSource({ getService: (async () => ({ ...sum("a_b"), networks: [] })) as never, listServices: async () => [sum("a_b"), sum("c_d")] }),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.equal(items.find((i) => i.metric === "traefik_requests")!.note, undefined);
+});

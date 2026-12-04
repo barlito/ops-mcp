@@ -4,17 +4,32 @@ import type { GhDeployment } from "../github/GitHubClient";
 
 export const GH_TOKEN = "github_pat_11AAAAAAA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
 
-// A node of the GraphQL deployments query (same field names; `ref` null when the ref is gone).
-export const gqlNode = (id: number, ref: string | null, createdAt: string, over: { state?: string | null; creator?: string | null; sha?: string } = {}) => ({
+// An item of the REST deployments list (trimmed to what is read).
+export const restDeployment = (id: number, ref: string | null, createdAt: string, sha = "9fceb02d0ae598e95dc970b74767f19372d61af8") => ({
+  id,
+  sha,
+  ref,
+  environment: "production",
+  creator: { login: "github-actions[bot]" },
+  created_at: createdAt,
+});
+
+// A node of the GraphQL statuses query (no ref: the token cannot read it).
+export const gqlNode = (id: number, over: { state?: string | null; creator?: string | null } = {}) => ({
   databaseId: id,
-  createdAt,
-  commitOid: over.sha ?? "9fceb02d0ae598e95dc970b74767f19372d61af8",
-  ref: ref === null ? null : { name: ref, prefix: /^v\d/.test(ref) ? "refs/tags/" : "refs/heads/" },
   creator: over.creator === null ? null : { login: over.creator ?? "github-actions[bot]" },
   latestStatus: over.state === null ? null : { state: over.state ?? "SUCCESS", logUrl: `https://github.com/barlito/carapp/actions/runs/${id}` },
 });
 
 export const gqlReply = (nodes: unknown[]) => ({ body: { data: { repository: { deployments: { nodes } } } } });
+
+// What GitHub really answers for a private repository with a Deployments-only token: partial FORBIDDEN errors, ref null.
+export const gqlPartialForbidden = (nodes: unknown[]) => ({
+  body: {
+    data: { repository: { deployments: { nodes: nodes.map((n) => ({ ...(n as object), ref: null })) } } },
+    errors: Array.from({ length: 6 }, (_, i) => ({ type: "FORBIDDEN", path: ["repository", "deployments", "nodes", i, "ref"], message: "Resource not accessible by personal access token" })),
+  },
+});
 
 export interface Reply {
   status?: number;

@@ -14,12 +14,14 @@ const QUEUE_WAIT_MS = 5000;
 const QUEUE_POLL_MS = 25;
 const REPO_PART = /^[A-Za-z0-9_.-]{1,100}$/;
 const MISSING_MS = 10 * 60_000;
+const MAX_RUN_URL = 300;
 
-// The only query ever sent: read-only, parameterised by validated owner and name.
-const DEPLOYMENTS_QUERY = `query($o:String!,$r:String!){repository(owner:$o,name:$r){deployments(last:${LIST_SIZE},environments:["production"]){nodes{databaseId createdAt commitOid ref{name prefix} creator{login} latestStatus{state logUrl}}}}}`;
+// The only GraphQL query ever sent: read-only, parameterised by validated owner and name. It leaves `ref` out: reading a
+// ref needs Contents access, which the token does not have (the REST list gives the ref with Deployments access).
+const STATUS_QUERY = `query($o:String!,$r:String!){repository(owner:$o,name:$r){deployments(last:${LIST_SIZE},environments:["production"]){nodes{databaseId createdAt commitOid creator{login} latestStatus{state logUrl}}}}}`;
 
-// swarm-deploy runs with --ref vX.Y.Z.
-export const isTagRef = (ref: string): boolean => /^v\d/.test(ref);
+// swarm-deploy runs with --ref vX.Y.Z; other tag styles (1.3.0) look the same.
+export const isTagRef = (ref: string): boolean => /^v?\d+\.\d+/.test(ref);
 
 export const isRepoName = (name: string): boolean => REPO_PART.test(name) && name !== "." && name !== "..";
 const RUN_URL = /^https:\/\/github\.com\//;
@@ -32,7 +34,7 @@ export interface GhDeployment {
   creator?: string;
   // A non-tag ref of a repo that also deploys tags: a swarm-rollback run. Branch-only repos always deploy from the branch.
   rollback: boolean;
-  // Latest status state, lower case: success, failure, error, inactive, in_progress, queued, pending.
+  // Latest status state, lower case: success, failure, error, inactive, in_progress, queued, pending; unknown when statuses could not be read.
   status: string;
   run_url?: string;
 }
@@ -49,11 +51,13 @@ export interface GitHubApi {
   deployment(repo: string, id: number, opts?: GhCallOptions): Promise<GhDeployment>;
 }
 
+const RestSchema = z.array(
+  z.object({ id: z.number(), ref: z.string().nullish(), sha: z.string().nullish(), created_at: z.string(), creator: z.object({ login: z.string() }).nullish() }),
+);
+type Rest = z.infer<typeof RestSchema>;
+
 const NodeSchema = z.object({
   databaseId: z.number(),
-  createdAt: z.string(),
-  commitOid: z.string().nullish(),
-  ref: z.object({ name: z.string(), prefix: z.string().nullish() }).nullish(),
   creator: z.object({ login: z.string() }).nullish(),
   latestStatus: z.object({ state: z.string(), logUrl: z.string().nullish() }).nullish(),
 });
@@ -61,19 +65,22 @@ const ReplySchema = z.object({
   data: z.object({ repository: z.object({ deployments: z.object({ nodes: z.array(NodeSchema.nullable()) }) }).nullable() }).nullish(),
   errors: z.array(z.object({ type: z.string().nullish(), message: z.string().nullish() })).nullish(),
 });
+type Statuses = Map<number, z.infer<typeof NodeSchema>>;
 
 interface CacheEntry {
   at: number;
-  list: GhDeployment[];
+  value: unknown;
 }
+
+const STALE_OK = new Set(["backend_unavailable", "backend_timeout"]);
 
 export class GitHubClient implements GitHubApi {
   private readonly limiter: SlotLimiter;
   private readonly cache = new Map<string, CacheEntry>();
-  // Repositories that answered NOT_FOUND, remembered so a guessed repository costs one request per period.
+  // Repositories that answered not found, remembered so a guessed repository costs one request per period.
   private readonly missing = new Map<string, number>();
   readonly owner: string;
-  private readonly graphqlUrl: string;
+  private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly cacheMs: number;
 
@@ -82,7 +89,7 @@ export class GitHubClient implements GitHubApi {
     config: { owner?: string; baseUrl?: string; timeoutMs?: number; slots?: number; cacheMs?: number } = {},
   ) {
     this.owner = config.owner ?? DEFAULT_OWNER;
-    this.graphqlUrl = `${(config.baseUrl ?? API_URL).replace(/\/+$/, "")}/graphql`;
+    this.baseUrl = (config.baseUrl ?? API_URL).replace(/\/+$/, "");
     this.timeoutMs = config.timeoutMs ?? 10_000;
     this.cacheMs = config.cacheMs ?? 60_000;
     this.limiter = new SlotLimiter(config.slots ?? 4);
@@ -98,72 +105,105 @@ export class GitHubClient implements GitHubApi {
     return found;
   }
 
-  // One query per repository gives the deployments and their latest status.
+  // Two requests per repository: the list (REST, with the refs) and the latest statuses (GraphQL, joined by id).
   private async list(repo: string, opts?: GhCallOptions): Promise<GhDeployment[]> {
     const [owner, name] = this.repoParts(repo);
     const key = `${owner}/${name}`;
-    const cached = this.cache.get(key);
-    if (cached && Date.now() - cached.at < this.cacheMs) return cached.list;
-    if ((this.missing.get(key) ?? 0) > Date.now()) throw notFound();
-    const release = await this.acquire(opts?.signal);
-    try {
-      const { status, body, headers } = await backendJson("GitHub", this.graphqlUrl, {
-        method: "POST",
-        headers: { authorization: `Bearer ${this.token}`, accept: "application/json", "content-type": "application/json", "user-agent": "ops-mcp" },
-        body: JSON.stringify({ query: DEPLOYMENTS_QUERY, variables: { o: owner, r: name } }),
-        timeoutMs: this.timeoutMs,
-        signal: opts?.signal,
-      });
-      try {
-        if (status !== 200 || body === undefined) throw failure(status, headers);
-        const list = this.parse(body, key);
-        this.remember(key, { at: Date.now(), list });
-        return list;
-      } catch (err) {
-        // Rate limit and 5xx: a stale answer beats none.
-        if (cached && err instanceof ToolError && err.code === "backend_unavailable") return cached.list;
-        throw err;
-      }
-    } finally {
-      release();
-    }
+    const [rest, statuses] = await Promise.all([
+      this.cached(`rest:${key}`, key, opts?.signal, () => this.fetchRest(owner, name, opts?.signal)),
+      this.cached(`gql:${key}`, key, opts?.signal, () => this.fetchStatuses(owner, name, opts?.signal)).catch((err: unknown) => {
+        // The deployments are still worth showing without their statuses; a missing repository or a cancel is not.
+        if (err instanceof ToolError && (err.code === "cancelled" || err.code === "not_found")) throw err;
+        return undefined;
+      }),
+    ]);
+    return this.join(rest, statuses);
   }
 
-  private parse(body: unknown, key: string): GhDeployment[] {
-    const reply = ReplySchema.safeParse(body);
-    if (!reply.success) throw unexpected();
-    const error = reply.data.errors?.[0];
-    if (error) {
-      const type = /^[A-Z_]{1,40}$/.test(error.type ?? "") ? error.type! : "UNKNOWN";
-      if (type === "NOT_FOUND") {
-        this.missing.set(key, Date.now() + MISSING_MS);
-        throw notFound();
-      }
-      if (type === "RATE_LIMITED") throw new ToolError("backend_unavailable", "GitHub rate limit exceeded, retry later.");
-      if (type === "FORBIDDEN") throw new ToolError("backend_auth", "GitHub refused the token (needs Deployments and Metadata read access on the repository).");
-      throw new ToolError("backend_unavailable", `GitHub answered with a GraphQL error (${type}).`);
-    }
-    const nodes = reply.data.data?.repository?.deployments.nodes;
-    if (!nodes) throw notFound();
-    const present = nodes.flatMap((n) => (n ? [n] : []));
+  private join(rest: Rest, statuses: Statuses | undefined): GhDeployment[] {
     // Decided on the whole fetched list: a repo that deploys tags deploys rollbacks from a branch.
-    const tagged = present.some((n) => n.ref?.prefix === "refs/tags/" || isTagRef(n.ref?.name ?? ""));
-    return present
-      .map((n): GhDeployment => {
-        const ref = n.ref?.name ?? "";
-        const url = n.latestStatus?.logUrl;
+    const tagged = rest.some((d) => isTagRef(d.ref ?? ""));
+    return rest
+      .map((d): GhDeployment => {
+        const ref = d.ref ?? "";
+        const node = statuses?.get(d.id);
+        const url = node?.latestStatus?.logUrl;
+        const creator = d.creator?.login ?? node?.creator?.login;
         return {
-          id: n.databaseId,
+          id: d.id,
           ref: redactAll(ref),
-          rollback: tagged && !(n.ref?.prefix === "refs/tags/" || isTagRef(ref)),
-          sha: n.commitOid ?? "",
-          created_at: n.createdAt,
-          ...(n.creator ? { creator: redactAll(n.creator.login) } : {}),
-          status: redactAll((n.latestStatus?.state ?? "pending").toLowerCase()),
-          ...(typeof url === "string" && RUN_URL.test(url) ? { run_url: url } : {}),
+          // An unknown ref (null) is neither a tag nor a rollback.
+          rollback: tagged && ref !== "" && !isTagRef(ref),
+          sha: d.sha ?? "",
+          created_at: d.created_at,
+          ...(creator ? { creator: redactAll(creator) } : {}),
+          status: statuses === undefined ? "unknown" : redactAll((node?.latestStatus?.state ?? "pending").toLowerCase()),
+          ...(typeof url === "string" && RUN_URL.test(url) ? { run_url: redactAll(url).slice(0, MAX_RUN_URL) } : {}),
         };
       })
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  }
+
+  private async fetchRest(owner: string, name: string, signal?: AbortSignal): Promise<Rest> {
+    const { status, body, headers } = await this.send(`${this.baseUrl}/repos/${owner}/${name}/deployments?environment=production&per_page=${LIST_SIZE}`, { method: "GET", signal });
+    if (status !== 200 || body === undefined) throw failure(status, headers);
+    const parsed = RestSchema.safeParse(body);
+    if (!parsed.success) throw unexpected();
+    return parsed.data;
+  }
+
+  private async fetchStatuses(owner: string, name: string, signal?: AbortSignal): Promise<Statuses> {
+    const { status, body, headers } = await this.send(`${this.baseUrl}/graphql`, { method: "POST", body: JSON.stringify({ query: STATUS_QUERY, variables: { o: owner, r: name } }), signal });
+    if (status !== 200 || body === undefined) throw failure(status, headers);
+    const reply = ReplySchema.safeParse(body);
+    if (!reply.success) throw unexpected();
+    const nodes = reply.data.data?.repository?.deployments.nodes;
+    // Partial errors (a field the token cannot read) never fail the repository: the data that came is used.
+    if (!nodes) {
+      const type = reply.data.errors?.[0]?.type;
+      if (type === "NOT_FOUND" || !reply.data.errors?.length) throw notFound();
+      if (type === "RATE_LIMITED") throw new ToolError("backend_unavailable", "GitHub rate limit exceeded, retry later.");
+      if (type === "FORBIDDEN") throw new ToolError("backend_auth", "GitHub refused the token (needs Deployments and Metadata read access on the repository).");
+      throw new ToolError("backend_unavailable", `GitHub answered with a GraphQL error (${/^[A-Z_]{1,40}$/.test(type ?? "") ? type : "UNKNOWN"}).`);
+    }
+    return new Map(nodes.flatMap((n) => (n ? [[n.databaseId, n] as const] : [])));
+  }
+
+  private async send(url: string, req: { method: string; body?: string; signal?: AbortSignal }): ReturnType<typeof backendJson> {
+    try {
+      return await backendJson("GitHub", url, {
+        method: req.method,
+        headers: { authorization: `Bearer ${this.token}`, accept: req.method === "POST" ? "application/json" : "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "ops-mcp", ...(req.body ? { "content-type": "application/json" } : {}) },
+        body: req.body,
+        timeoutMs: this.timeoutMs,
+        signal: req.signal,
+      });
+    } catch (err) {
+      // The generic cap message talks about queries of other backends.
+      if (err instanceof ToolError && err.code === "query_rejected") throw new ToolError("backend_unavailable", "GitHub answer too large.");
+      throw err;
+    }
+  }
+
+  // Fresh entries are served as is; on a rate limit, a 5xx, a timeout or an unreachable GitHub a stale one beats none.
+  private async cached<T>(key: string, repoKey: string, signal: AbortSignal | undefined, fetcher: () => Promise<T>): Promise<T> {
+    const cached = this.cache.get(key);
+    if (cached && Date.now() - cached.at < this.cacheMs) return cached.value as T;
+    if ((this.missing.get(repoKey) ?? 0) > Date.now()) throw notFound();
+    const release = await this.acquire(signal);
+    try {
+      const value = await fetcher();
+      this.cache.delete(key);
+      this.cache.set(key, { at: Date.now(), value });
+      if (this.cache.size > MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
+      return value;
+    } catch (err) {
+      if (err instanceof ToolError && err.code === "not_found") this.missing.set(repoKey, Date.now() + MISSING_MS);
+      if (cached && err instanceof ToolError && STALE_OK.has(err.code)) return cached.value as T;
+      throw err;
+    } finally {
+      release();
+    }
   }
 
   private repoParts(repo: string): [string, string] {
@@ -185,12 +225,6 @@ export class GitHubClient implements GitHubApi {
       if (Date.now() >= deadline) throw new ToolError("backend_unavailable", "Too many concurrent GitHub requests, retry shortly.");
       await new Promise((r) => setTimeout(r, QUEUE_POLL_MS));
     }
-  }
-
-  private remember(key: string, entry: CacheEntry): void {
-    this.cache.delete(key);
-    this.cache.set(key, entry);
-    if (this.cache.size > MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
   }
 }
 

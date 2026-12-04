@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ServiceSummary } from "../cluster/types";
 import { GitHubClient, type GhDeployment, type GitHubApi } from "../github/GitHubClient";
-import { ghDeployment, gqlNode, gqlReply, GH_TOKEN, startGitHubStub } from "../test-support/github";
+import { ghDeployment, gqlNode, gqlReply, GH_TOKEN, restDeployment, startGitHubStub } from "../test-support/github";
 import { testRegistry } from "../test-support/fixtures";
 import { connect, stubSource, textOf } from "../test-support/mcp";
 import { ToolError } from "./contract";
@@ -138,12 +138,10 @@ test("a failing GitHub lookup only costs a note; other repos still fuse", async 
 
 test("with the real client against a stub GitHub, no output or audit row holds the token", async () => {
   const stub = await startGitHubStub({
-    "/graphql": (seen) => {
-      const repo = (JSON.parse(seen.body) as { variables: { r: string } }).variables.r;
-      if (repo === "carapp") return gqlReply([gqlNode(10, "v1.4.3", "2026-06-01T11:40:00Z")]);
-      if (repo === "shop") return { status: 401, body: { message: `Bad credentials ${GH_TOKEN}` } };
-      return gqlReply([]);
-    },
+    "/repos/barlito/carapp/deployments": { body: [restDeployment(10, "v1.4.3", "2026-06-01T11:40:00Z")] },
+    "/repos/barlito/shop/deployments": { status: 401, body: { message: `Bad credentials ${GH_TOKEN}` } },
+    "/repos/barlito/observability-stack/deployments": { body: [] },
+    "/graphql": gqlReply([gqlNode(10)]),
   });
   try {
     const { call, stores } = await connect([opsRecentDeploys], { cluster, github: new GitHubClient(GH_TOKEN, { baseUrl: stub.url }) });

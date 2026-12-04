@@ -416,3 +416,29 @@ test("a p95 at the last finite bucket is a lower bound", async () => {
   assert.match(metrics(r).get("traefik_p95_latency")!.note, /before and after p95 at or above 5 s \(last histogram bucket, assuming Traefik default buckets\): lower bound/);
   assert.match(r.structuredContent?.summary as string, /p95 ≥5000→≥5000 ms/);
 });
+
+test("deploy_id only uses the rollout that matchDeployment attaches to THAT deployment among all of the repo's", async () => {
+  const status = { state: "completed", started_at: "2026-06-01T11:32:00.000Z", completed_at: "2026-06-01T11:33:00.000Z" };
+  const run = async (picked: number, all: Array<ReturnType<typeof ghDeployment>>) => {
+    const github = { recentDeployments: async () => all, deployment: async (_r: string, id: number) => all.find((d) => d.id === id)! };
+    const { call } = await connect([opsDeployImpact], { cluster: cluster({ status, updated: "2026-06-01T11:33:00.000Z" }), loki: logs(OLD, AFTER, Date.parse("2026-06-01T11:32:00Z")), prom: fullProm(), github });
+    return (await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: picked })).structuredContent?.summary as string;
+  };
+  // Two branch deployments 2 minutes apart: the rollout belongs to the nearer, newer one.
+  const branches = [ghDeployment({ id: 2, ref: "master", rollback: false, created_at: "2026-06-01T11:31:30Z" }), ghDeployment({ id: 1, ref: "master", rollback: false, created_at: "2026-06-01T11:29:30Z" })];
+  assert.doesNotMatch(await run(2, branches), /no Swarm rollout linked/);
+  assert.match(await run(1, branches), /no Swarm rollout linked to this deployment/);
+  // The same tag deployed twice 12 minutes apart: only the later one is linked to the rollout.
+  const tags = [ghDeployment({ id: 4, ref: "v1.4.3", created_at: "2026-06-01T11:31:00Z" }), ghDeployment({ id: 3, ref: "v1.4.3", created_at: "2026-06-01T11:19:00Z" })];
+  assert.doesNotMatch(await run(4, tags), /no Swarm rollout linked/);
+  assert.match(await run(3, tags), /no Swarm rollout linked to this deployment/);
+});
+
+test("after a Swarm rollback only the nearest deployment before the rollout is its deployment", async () => {
+  const rb = { state: "rollback_completed", started_at: "2026-06-01T11:31:00.000Z" };
+  const all = [ghDeployment({ id: 6, ref: "v1.5.1", created_at: "2026-06-01T11:30:00Z" }), ghDeployment({ id: 5, ref: "v1.5.0", created_at: "2026-06-01T11:20:00Z" })];
+  const github = { recentDeployments: async () => all, deployment: async (_r: string, id: number) => all.find((d) => d.id === id)! };
+  const { call } = await connect([opsDeployImpact], { cluster: cluster({ status: rb, tag: "v1.4.2" }), loki: logs(OLD, AFTER, Date.parse("2026-06-01T11:30:00Z")), prom: fullProm(), github });
+  assert.match((await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 5 })).structuredContent?.summary as string, /no Swarm rollout linked/);
+  assert.doesNotMatch((await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 6 })).structuredContent?.summary as string, /no Swarm rollout linked/);
+});

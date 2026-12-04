@@ -110,16 +110,23 @@ export const opsDeployImpact = defineTool({
       if (repo === undefined) throw new ToolError("invalid_arguments", `No repository known for ${args.service} (registry stack_projects, or a stack named like the repository): pass ts instead of deploy_id.`);
       const deployment = await ctx.github.deployment(repo, args.deploy_id, { signal: ctx.signal });
       const created = Date.parse(deployment.created_at);
-      // Only a rollout the linking rules attach to THAT deployment is its rollout (not the next deployment's, minutes later).
-      // After an automatic rollback the failed image is gone from the spec: the deployment is related by time alone.
-      const related = rollbackState
-        ? swarmAt >= created && swarmAt - created <= ROLLOUT_MS
+      // Only a rollout the linking rules attach to THAT deployment is its rollout: it must be the one matchDeployment picks
+      // among all the deployments of the repository (not a newer redeploy of the same tag, minutes later).
+      const others = await ctx.github.recentDeployments(repo, { from: new Date(0), to: ctx.now() }, { signal: ctx.signal }).catch((err: unknown) => {
+        if (err instanceof ToolError && err.code === "cancelled") throw err;
+        return [];
+      });
+      const all = [...others.filter((d) => d.id !== deployment.id), deployment];
+      // After an automatic rollback the failed image is gone from the spec: the nearest deployment created before the rollout, by time alone.
+      const picked = rollbackState
+        ? all.filter((d) => swarmAt >= Date.parse(d.created_at) && swarmAt - Date.parse(d.created_at) <= ROLLOUT_MS).sort((x, y) => Date.parse(y.created_at) - Date.parse(x.created_at))[0]
         : matchDeployment(
-          { at: swarmAt, images: [service.image], changed: service.previous_image === undefined || JSON.stringify(service.previous_image) !== JSON.stringify(service.image), hasState: service.update_status !== undefined },
-          [deployment],
-          repo,
-          ctx.github.owner,
-        ) !== undefined;
+            { at: swarmAt, images: [service.image], changed: service.previous_image === undefined || JSON.stringify(service.previous_image) !== JSON.stringify(service.image), hasState: service.update_status !== undefined },
+            all,
+            repo,
+            ctx.github.owner,
+          );
+      const related = picked?.id === deployment.id;
       rolledBack = related && rollbackState;
       const rolledOut = related && !rolledBack;
       instant = rolledOut ? swarmAt : created;

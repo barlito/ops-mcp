@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanLine, fingerprint, groupPatterns, shorten, type LogEntry } from "./fingerprint";
+import { cleanLine, fingerprint, groupPatterns, mergeDisplayed, shorten, type LogEntry, type PatternGroup } from "./fingerprint";
 
 test("lines differing by ids, addresses, numbers and timestamps share a pattern", () => {
   const lines = [
@@ -85,7 +85,7 @@ test("access-log lines collapse query strings and random segments but keep disti
 });
 
 test("fingerprinting stays linear on adversarial input", () => {
-  const inputs = ["a:".repeat(2000), "/".repeat(4000), "1:".repeat(2000), "?".repeat(4000), `${"a".repeat(3000)}/`, "0123456789".repeat(400), "/ab".repeat(1300)];
+  const inputs = ["a:".repeat(2000), "/".repeat(4000), "1:".repeat(2000), "?".repeat(4000), `${"a".repeat(3000)}/`, "0123456789".repeat(400), "/ab".repeat(1300), '{a="'.repeat(2000), "ab,".repeat(4000), "ab, ".repeat(4000), "a-b ".repeat(4000), 'No route found for "'.repeat(600), `"${"x".repeat(1900)}`, "(from \"".repeat(1000)];
   const t = performance.now();
   for (const input of inputs) fingerprint(input);
   assert.ok(performance.now() - t < 1000, `took ${performance.now() - t} ms`);
@@ -187,4 +187,37 @@ test("composed durations, uppercase units, Zulu clock times and null-safe calls"
 test("shorten does not split surrogate pairs", () => {
   const text = "😀".repeat(200);
   for (const max of [20, 21, 33, 100]) assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(shorten(text, max)), `max ${max}`);
+});
+
+test("lines embedding other log lines group by cause: selector blocks and quoted entries collapse", () => {
+  const loki = (labels: string, ts: string) => `entry for stream '{${labels}}' has timestamp too old: ${ts}, oldest acceptable timestamp is: 2026-12-02T10:00:00Z`;
+  assert.equal(fingerprint(loki('service_name="a_php", server="x", detected_level="error"', "2026-12-03T10:00:00Z")), fingerprint(loki('server="y", service_name="b_db"', "2026-12-01T01:02:03Z")));
+  const alloy = (stream: string, n: number) => `level=error ts=2026-12-03T10:00:0${n}Z msg="final error sending batch" status=400 error="server returned HTTP status 400 Bad Request (400): entry for stream '{service_name=\\"${stream}\\", server=\\"x\\"}' has timestamp too old: 2026-12-03T09:00:00Z, oldest acceptable timestamp is: 2026-12-02T10:00:00Z"`;
+  assert.equal(fingerprint(alloy("a_php", 1)), fingerprint(alloy("zzz_worker", 2)));
+  const wrapped = (inner: string) => `level=warn msg="retrying" detail="${inner} level=error msg=${"x".repeat(120)}"`;
+  assert.equal(fingerprint(wrapped("boom one")), fingerprint(wrapped("boom two")));
+  assert.match(fingerprint(wrapped("boom one")), /detail=<entry>/);
+});
+
+test("404 scans of NotFoundHttpException collapse to one pattern whatever the URL", () => {
+  const line = (url: string) => `Symfony\\Component\\HttpKernel\\Exception\\NotFoundHttpException: No route found for "GET ${url}" (from "https://ref.example.com/a")`;
+  const a = fingerprint(line("https://ytcg.example.com/wp-login.php"));
+  assert.equal(a, fingerprint(line("https://ytcg.example.com/.env?x=1")));
+  assert.equal(a, fingerprint(line("/admin/config.php")));
+  assert.match(a, /No route found for "GET <url>" \(from <url>\)/);
+});
+
+test("long comma-separated lists collapse, short ones and plain sentences stay", () => {
+  const algos = (list: string) => `Unsupported algorithm. Supported: ${list}`;
+  assert.equal(fingerprint(algos("aes128-ctr, aes192-ctr, aes256-ctr, chacha20-poly1305@openssh.com, hmac-sha2-256, hmac-sha2-512")), "Unsupported algorithm. Supported: <list>");
+  assert.equal(fingerprint(algos("aes128-ctr,aes192-ctr,aes256-ctr,hmac-sha1,hmac-sha2-256,none")), "Unsupported algorithm. Supported: <list>");
+  assert.equal(fingerprint("tried a, b and c in order"), "tried a, b and c in order");
+  assert.equal(fingerprint("disk full on the data volume right now"), "disk full on the data volume right now");
+});
+
+test("mergeDisplayed sums the groups that display the same pattern", () => {
+  const g = (key: string, count: number, last: bigint, example: string): PatternGroup => ({ server: "s", service: "x", level: "error", pattern: "same", key, count, first: last, last, example });
+  const merged = mergeDisplayed([g("k1", 3, 5n, "old"), g("k2", 4, 9n, "new"), { ...g("k3", 1, 1n, "other"), service: "y" }]);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged.map((m) => [m.service, m.count, m.example]), [["x", 7, "new"], ["y", 1, "other"]]);
 });

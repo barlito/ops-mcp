@@ -23,6 +23,14 @@ const DURATION = String.raw`(?<![\w.])(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|seconds|se
 const RULES: [RegExp, string | ((m: string) => string)][] = [
   [/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, "<ts>"],
   [new RegExp(String.raw`\b${MONTH}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?`, "g"), "<ts>"],
+  // Log lines embedding other log lines: stream selectors ({a="b", c="d"}, also with escaped quotes) are one placeholder.
+  [/\{[A-Za-z_]\w*=~?\\?"[^{}]{0,1000}\}/g, "<selector>"],
+  // A 404 scan: the URL (and its referer) never splits a pattern.
+  [/(No route found for\s+\\?"(?:[A-Z]+\s+)?)[^"\\]{0,2000}(\\?")/g, "$1<url>$2"],
+  [/\(from \\?"[^"\\]{0,2000}\\?"\)/g, "(from <url>)"],
+  // Long comma-separated lists (algorithms, hosts, ...), or space-separated algorithm-like names.
+  [/(?:[\w@.+-]{2,40},\s*){5,}[\w@.+-]{2,40}/g, "<list>"],
+  [/(?:[a-z0-9]+(?:-[a-z0-9@.]+)+ ){5,}[a-z0-9]+(?:-[a-z0-9@.]+)+/g, "<list>"],
   // A query string; `?->` is a PHP null-safe call.
   [/(?<=[\w/.~%-])\?(?!->)[^\s"']+/g, "?<q>"],
   // Random-looking path segments only: ULIDs, or 16+ base62 characters with several digits and no separator or extension.
@@ -35,6 +43,8 @@ const RULES: [RegExp, string | ((m: string) => string)][] = [
   [/(?<![\w:])(?=[0-9a-f:]*(?:::|(?:[0-9a-f]{1,4}:){7}))(?=[0-9a-f:]*[0-9a-f])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{1,4}|(?<=::))(?!\w|:[\w:])/gi, "<ip>"],
   [new RegExp(DURATION, "g"), "<dur>"],
   [/\b(?:0x)?[0-9a-f]{8,}\b/gi, "<hex>"],
+  // A long quoted value that embeds another log line.
+  [/"(?:[^"\\\n]|\\.){100,2000}"/g, (m) => (/<selector>|level=|msg=|<ts>/.test(m) ? '<entry>' : m)],
   // A token quoted with escaped quotes (\"bob\") first, so the quotes never pair up with the next ones.
   [/\\"[^"\\\s]{0,512}\\"/g, "<qstr>"],
   // Quoted tokens without whitespace; a quoted message keeps its words. Whole strings are matched so quotes never pair up wrongly.
@@ -71,6 +81,25 @@ export interface PatternGroup {
 }
 
 const PATTERN_CHARS = 160;
+
+// Groups whose shortened pattern displays the same are one pattern for the reader: counts add up, the latest example stays.
+export function mergeDisplayed(groups: PatternGroup[]): PatternGroup[] {
+  const merged = new Map<string, PatternGroup>();
+  for (const g of groups) {
+    const key = [g.server, g.service, g.level, g.pattern].join("\u0000");
+    const m = merged.get(key);
+    if (!m) merged.set(key, { ...g });
+    else {
+      m.count += g.count;
+      if (g.first < m.first) m.first = g.first;
+      if (g.last > m.last) {
+        m.last = g.last;
+        m.example = g.example;
+      }
+    }
+  }
+  return [...merged.values()];
+}
 
 // Display only (never a grouping key). Keeps the head and the tail: the cause of an error is usually the last words of the line.
 export function shorten(text: string, max: number): string {

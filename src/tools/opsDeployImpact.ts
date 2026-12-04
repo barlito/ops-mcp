@@ -3,6 +3,7 @@ import { timeOf } from "../cluster/swarm";
 import { linkOf, resolveRepo } from "../github/fuse";
 import { countLines } from "../logs/count";
 import { SAMPLE_LINES } from "../logs/fetch";
+import { mergeDisplayed } from "../logs/fingerprint";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
 import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
@@ -205,8 +206,8 @@ export const opsDeployImpact = defineTool({
       "groups" in patterns
         ? (() => {
             const known = new Set(patterns.groups[0].map((g) => g.key));
-            return patterns.groups[1]
-              .filter((g) => !known.has(g.key) && g.count >= MIN_PATTERN_COUNT)
+            return mergeDisplayed(patterns.groups[1].filter((g) => !known.has(g.key)))
+              .filter((g) => g.count >= MIN_PATTERN_COUNT)
               .sort((a, b) => b.count - a.count)
               .slice(0, TOP_PATTERNS)
               .map((g) => ({ kind: "pattern", level: g.level, pattern: g.pattern, count: g.count, example: g.example }));

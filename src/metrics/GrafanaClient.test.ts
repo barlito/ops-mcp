@@ -37,6 +37,11 @@ test("a refused token is backend_unavailable", async () => {
   });
 });
 
+test("a token without GRAFANA_URL targets http://grafana:3000", async () => {
+  const c = grafanaFromEnv({ GRAFANA_TOKEN_FILE: writeTemp("grafana-token", "glsa_secret") }) as unknown as { baseUrl: string };
+  assert.equal(c.baseUrl, "http://grafana:3000");
+});
+
 test("grafanaFromEnv: off without a URL, a client with a token file, a failing source when the token is unreadable", async () => {
   const file = writeTemp("grafana-token", "glsa_secret\n");
   assert.equal(grafanaFromEnv({}), undefined);

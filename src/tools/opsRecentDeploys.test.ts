@@ -63,15 +63,15 @@ const run = async (gh: GitHubApi | undefined, args: Record<string, unknown> = {}
   return r;
 };
 
-test("attaches the GitHub deployment with the same tag; Swarm updates come first, then deployments with no matching Swarm update", async () => {
+test("attaches the GitHub deployment with the same tag; failed deployments first, then Swarm updates, then the other deployments with no matching Swarm update", async () => {
   const r = await run(github);
   const items = r.structuredContent?.items as Item[];
   assert.deepEqual(items.map((i) => [i.service, i.repo, i.github?.deployment_id, i.github?.kind, i.github_only ?? false]), [
+    [undefined, "barlito/carapp", 11, "deploy", true],
     ["carapp_worker", undefined, 10, "deploy", false],
     ["carapp_php", undefined, 10, "deploy", false],
     ["shop_web", undefined, 20, "rollback", false],
     ["obs_alloy", undefined, undefined, undefined, false],
-    [undefined, "barlito/carapp", 11, "deploy", true],
     [undefined, "barlito/carapp", 12, "deploy", true],
   ]);
   assert.deepEqual(items.find((i) => i.service === "carapp_php")?.github, {
@@ -84,10 +84,10 @@ test("attaches the GitHub deployment with the same tag; Swarm updates come first
     creator: "github-actions[bot]",
     created_at: "2026-06-01T11:40:00Z",
   });
-  const only = items[4]!;
+  const only = items[0]!;
   assert.deepEqual([only.github.tag, only.github.status, only.image, only.stack], ["v1.4.4", "failure", undefined, "carapp"]);
-  assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items[2]!.github, tag: "v2.0.1", ref: "main", creator: "github-actions", sha: "9fceb02", kind: "rollback" });
-  assert.equal(r.structuredContent?.summary, "4 service updates in the window, 2 GitHub deployments with no current Swarm update in the window (Swarm keeps only the last update) (1 failed)");
+  assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items.find((i) => i.service === "shop_web")!.github, tag: "v2.0.1", ref: "main", creator: "github-actions", sha: "9fceb02", kind: "rollback" });
+  assert.equal(r.structuredContent?.summary, "1 failed deploy; 4 service updates in the window, 2 GitHub deployments with no current Swarm update in the window (Swarm keeps only the last update)");
   assert.match(textOf(r), /barlito\/carapp \(no matching current Swarm update\)/);
 });
 
@@ -99,7 +99,7 @@ test("a tag an update used to run (previous_image) does not hide its deployment:
 test("github_only items never evict Swarm updates from the limit", async () => {
   const r = await run(github, { limit: 2 });
   const items = r.structuredContent?.items as Item[];
-  assert.deepEqual(items.map((i) => i.service), ["carapp_worker", "carapp_php", undefined, undefined]);
+  assert.deepEqual(items.map((i) => i.service), [undefined, "carapp_worker", "carapp_php", undefined]);
   assert.equal(r.structuredContent?.truncated, true);
 });
 
@@ -184,8 +184,8 @@ test("a deployment matched through a guessed repository carries repo_guess", asy
     github: { ...github, recentDeployments: async (repo) => deployments[repo === "carapp" ? "barlito/carapp" : repo] ?? [] },
   });
   const items = (await call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[];
-  assert.deepEqual([items[0]!.github.deployment_id, items[0]!.repo_guess], [10, true]);
-  assert.deepEqual([items[1]!.github_only, items[1]!.repo_guess], [true, true]);
+  assert.deepEqual([items[1]!.github.deployment_id, items[1]!.repo_guess], [10, true]);
+  assert.deepEqual([items[0]!.github_only, items[0]!.repo_guess], [true, true]);
 });
 
 test("deployments of a stack without an image build (branch ref) are deploys, not rollbacks", async () => {
@@ -279,6 +279,7 @@ test("deployments without a Swarm update are capped at 20 with the omitted count
   const only = items.filter((i) => i.github_only);
   assert.equal(only.length, 20);
   assert.match(r.structuredContent?.summary as string, /20 GitHub deployments with no current Swarm update in the window \(Swarm keeps only the last update\), 6 more not listed/);
+  assert.doesNotMatch(r.structuredContent?.summary as string, /failed/);
   const linked = new Set(items.filter((i) => !i.github_only && i.github).map((i) => i.github.deployment_id));
   assert.ok(linked.has(10));
   assert.ok(only.every((i) => !linked.has(i.github.deployment_id)));
@@ -307,7 +308,7 @@ test("an unchanged update that matches a GitHub deployment stays visible", async
     });
   const r = await (await connect([opsRecentDeploys], { cluster: unchanged, github, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" });
   const items = r.structuredContent?.items as Item[];
-  assert.equal(items[0]!.github?.deployment_id, 10);
+  assert.equal(items.find((i) => !i.github_only)!.github?.deployment_id, 10);
   assert.doesNotMatch(r.structuredContent?.summary as string, /hidden/);
 });
 
@@ -467,5 +468,31 @@ test("failed deployments are always listed, before the other github_only items, 
   const only = (r.structuredContent?.items as Item[]).filter((i) => i.github_only);
   assert.deepEqual(only.slice(0, 2).map((i) => i.github.deployment_id), [300, 301]);
   assert.equal(only.length, 22);
-  assert.match(r.structuredContent?.summary as string, /22 GitHub deployments .*\(2 failed\), 5 more not listed/);
+  assert.match(r.structuredContent?.summary as string, /^2 failed deploys; .*22 GitHub deployments .*, 5 more not listed/);
+});
+
+test("a failed deployment survives a low max_bytes: it comes first in items and the summary starts with the count", async () => {
+  const r = await (await connect([opsRecentDeploys], { cluster, github, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 50, max_bytes: 1024 });
+  const items = r.structuredContent?.items as Item[];
+  assert.equal(items[0]!.github.deployment_id, 11);
+  assert.ok(items.length < 6);
+  assert.match(r.structuredContent?.summary as string, /^1 failed deploy; /);
+});
+
+test("a failed deployment linked to a Swarm update is listed once, with that update", async () => {
+  const gh: GitHubApi = { recentDeployments: async (repo) => (repo === "barlito/carapp" ? [ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T11:40:00Z", status: "failure" })] : []), deployment: async () => ghDeployment({ id: 1 }) };
+  const r = await run(gh);
+  const items = r.structuredContent?.items as Item[];
+  assert.equal(items.filter((i) => i.github?.deployment_id === 10).length, 2);
+  assert.ok(items.filter((i) => i.github?.deployment_id === 10).every((i) => !i.github_only));
+  assert.doesNotMatch(r.structuredContent?.summary as string, /failed deploy/);
+});
+
+test("same tag with a digest on one side only is neither same_version nor silent", async () => {
+  const s = service("carapp_php", "v1.4.3", "2026-06-01T11:45:00.000Z", "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: "2026-06-01T11:44:00.000Z", completed_at: s.updated_at }, image: { ...s.image, digest: "sha256:bbbbbbbbbbbb" }, previous_image: s.image }) });
+  const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.equal(item!.same_version, undefined);
+  assert.equal(item!.image_change, "same tag, digest unknown on one side");
 });

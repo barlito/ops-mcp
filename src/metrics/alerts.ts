@@ -1,6 +1,4 @@
 import { z } from "zod";
-import { redactAll } from "../platform/redact/secrets";
-import { errorMessage } from "../platform/util";
 import type { Scope } from "../tools/contract";
 import type { AlertSource, CallOptions, PromAlert } from "./PromClient";
 
@@ -80,7 +78,7 @@ export async function collectAlerts(prom: AlertSource, grafana: AlertSource | un
     notes.push("alert state unknown: Grafana is not configured");
   } else if (fromGrafana.status === "rejected") {
     state = "unreachable";
-    notes.push(`alert state unknown: Grafana unreachable (${redactAll(errorMessage(fromGrafana.reason))})`);
+    notes.push(`alert state unknown: Grafana unreachable`);
   } else {
     sources.push("grafana");
     raw.push(...fromGrafana.value.map((a): [AlertItem["source"], PromAlert] => ["grafana", a]));

@@ -34,7 +34,7 @@ export const alertsSection: OverviewSection<Part> = {
   },
   summarize(parts) {
     const lines = [...parts].map(([slug, p]) => {
-      if (p.grafana !== "ok") return `${slug}: alert state unknown${p.firing > 0 ? ` (Prometheus: ${p.firing} firing (${p.names.join(", ")}))` : ""}`;
+      if (p.grafana !== "ok") return p.firing > 0 ? `${slug}: ${p.firing} firing in Prometheus (${p.names.join(", ")})` : `${slug}: no Prometheus alert firing`;
       if (p.firing > 0) return `${slug}: ${p.firing} firing (${p.names.join(", ")})`;
       const doubt = p.firing_without_server > 0 || p.notes.some((n) => n.includes("malformed"));
       return `${slug}: ${doubt ? "none attributed to this server" : "no firing alert"}`;

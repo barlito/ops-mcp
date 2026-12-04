@@ -38,7 +38,7 @@ test("a failing Grafana only adds a note, a failing Prometheus is an error", asy
   const grafana = { alerts: async () => Promise.reject(new ToolError("backend_unavailable", "Grafana is unreachable")) };
   const ok = await (await connect([opsAlerts], { prom, grafana })).call("ops_alerts");
   assert.ok(!ok.isError);
-  assert.match(ok.structuredContent?.summary as string, /^Alert state unknown: Grafana unreachable \(Grafana is unreachable\)\. 2 firing, 1 pending/);
+  assert.match(ok.structuredContent?.summary as string, /^Alert state unknown: Grafana unreachable\. 2 firing, 1 pending/);
   const down = fakeProm({ alerts: async () => Promise.reject(new ToolError("backend_timeout", "Prometheus did not answer")) });
   assert.match(textOf(await (await connect([opsAlerts], { prom: down, grafana })).call("ops_alerts")), /^Error \[backend_timeout\]/);
 });
@@ -69,7 +69,7 @@ test("malformed alerts are skipped with a note, long values are truncated", asyn
 });
 
 test("an empty alert list without Grafana never claims that no alert can fire", async () => {
-  const r = await (await connect([opsAlerts], { prom: fakeProm({ alerts: async () => [], hasRules: async () => false }) })).call("ops_alerts");
+  const r = await (await connect([opsAlerts], { prom: fakeProm({ alerts: async () => [] }) })).call("ops_alerts");
   assert.deepEqual(r.structuredContent?.items, []);
   assert.equal(r.structuredContent?.summary, "Alert state unknown: Grafana is not configured. 0 firing, 0 pending, 0 other (sources: prometheus)");
   assert.doesNotMatch(textOf(r), /no alert can fire|rules configured/i);

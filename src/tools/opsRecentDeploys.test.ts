@@ -245,7 +245,7 @@ test("updates with the same image and no update state are hidden and counted, in
   const { call } = await connect([opsRecentDeploys], { cluster: source });
   const r = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 20 });
   assert.deepEqual((r.structuredContent?.items as Item[]).map((i) => i.service), ["s1_web", "s3_web", "s5_web"]);
-  assert.match(r.structuredContent?.summary as string, /^6 service updates in the window \(3 unchanged hidden: same image, no update state\)/);
+  assert.match(r.structuredContent?.summary as string, /^6 service updates in the window \(3 unchanged hidden: same image or not deployed\)/);
   const all = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 20, include_unchanged: true });
   assert.equal((all.structuredContent?.items as Item[]).length, 6);
   assert.doesNotMatch(all.structuredContent?.summary as string, /hidden/);
@@ -266,4 +266,72 @@ test("lookups continue past hidden updates until the limit is filled, and next_c
   } while (cursor && ++pages < 10);
   assert.deepEqual(seen, ["s5_web", "s6_web", "s7_web", "s9_web", "s10_web", "s11_web"]);
   assert.ok(!(await call("ops_recent_deploys", { server: "ovh-prod-1", cursor: "garbage!" })).structuredContent);
+});
+
+const walk = async (cluster: () => ReturnType<typeof stubSource>, args: Record<string, unknown>, gh?: GitHubApi) => {
+  const { call } = await connect([opsRecentDeploys], { cluster, github: gh, registry: mapped });
+  const pages: Array<{ items: Item[]; summary: string; truncated: boolean }> = [];
+  let cursor: string | undefined;
+  do {
+    const r = await call("ops_recent_deploys", { server: "ovh-prod-1", ...args, ...(cursor ? { cursor } : {}) });
+    assert.ok(!r.isError, textOf(r));
+    const env = r.structuredContent as { items: Item[]; summary: string; truncated: boolean; next_cursor?: string };
+    pages.push(env);
+    cursor = env.next_cursor;
+  } while (cursor && pages.length < 40);
+  assert.ok(pages.length < 40, "paging must terminate");
+  return pages;
+};
+
+test("updates sharing the same millisecond are paged without loss or repeat", async () => {
+  const list = Array.from({ length: 7 }, (_, i) => service(`s${i}_web`, "v2", minute(50), `s${i}`));
+  const source = () => stubSource({ listServices: async () => list, serviceUpdateHistory: async (id) => ({ service: id, created_at: "", updated_at: minute(50), update_status: { state: "completed" }, image: { name: "x", tag: "v2" } }) });
+  const pages = await walk(source, { limit: 2 });
+  assert.deepEqual(pages.flatMap((p) => p.items.map((i) => i.service)), list.map((s) => s.name));
+});
+
+test("failing lookups still advance the cursor and the walk ends, reporting the failure", async () => {
+  const list = Array.from({ length: 150 }, (_, i) => service(`s${i}_web`, "v2", minute(10 + (i % 40)), `s${i}`));
+  const source = () => stubSource({ listServices: async () => list, serviceUpdateHistory: async () => Promise.reject(new ToolError("server_unreachable", "docker down")) });
+  const pages = await walk(source, { limit: 5 });
+  assert.equal(pages.length, 30);
+  assert.match(pages[0]!.summary, /5 lookups failed, stopped/);
+  assert.equal(pages[0]!.truncated, true);
+});
+
+test("a cancelled lookup aborts the call", async () => {
+  const source = () => stubSource({ listServices: async () => services, serviceUpdateHistory: async () => Promise.reject(new ToolError("cancelled", "The request was cancelled.")) });
+  const { call } = await connect([opsRecentDeploys], { cluster: source });
+  assert.match(textOf(await call("ops_recent_deploys", { server: "ovh-prod-1" })), /^Error \[cancelled\]/);
+});
+
+test("deployments without a Swarm update are listed on the first page only, capped, and never repeated", async () => {
+  const many: Record<string, GhDeployment[]> = { "barlito/carapp": Array.from({ length: 5 }, (_, i) => ghDeployment({ id: 100 + i, ref: `v9.0.${i}`, created_at: `2026-06-01T11:${String(50 - i).padStart(2, "0")}:00Z`, status: "failure" })) };
+  const gh: GitHubApi = { recentDeployments: async (repo) => many[repo] ?? [], deployment: async () => ghDeployment({ id: 1 }) };
+  const source = () => stubSource({ listServices: async () => services, serviceUpdateHistory: async (id) => {
+    const s = services.find((x) => x.id === id)!;
+    return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, update_status: { state: "completed" }, image: s.image };
+  } });
+  const pages = await walk(source, { limit: 2 }, gh);
+  const only = pages.flatMap((p) => p.items.filter((i) => i.github_only));
+  assert.equal(only.length, 2);
+  assert.deepEqual(pages.slice(1).flatMap((p) => p.items.filter((i) => i.github_only)), []);
+  assert.match(pages[0]!.summary, /2 GitHub deployments without a matching Swarm update \(2 failed\), 3 more not listed/);
+  const ids = pages.flatMap((p) => p.items.flatMap((i) => (i.github ? [`${i.service}:${i.github.deployment_id}`] : [])));
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("a service Swarm touched long after its update completed is not a deploy: hidden, counted, no started_at", async () => {
+  const touched = () =>
+    stubSource({
+      listServices: async () => [service("x_web", "v2", "2026-06-01T11:50:00.000Z", "x")],
+      serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:50:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T10:00:00.000Z", completed_at: "2026-06-01T10:01:00.000Z" }, image: { name: "x", tag: "v2" }, previous_image: { name: "x", tag: "v1" } }),
+    });
+  const { call } = await connect([opsRecentDeploys], { cluster: touched });
+  const hidden = await call("ops_recent_deploys", { server: "ovh-prod-1" });
+  assert.deepEqual(hidden.structuredContent?.items, []);
+  assert.match(hidden.structuredContent?.summary as string, /1 unchanged hidden/);
+  const shown = (await call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true })).structuredContent?.items as Item[];
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0]!.started_at, undefined);
 });

@@ -37,7 +37,7 @@ async function countRows(loki: LokiApi, scope: ScopeParams, levels: ReturnType<t
 export const opsLogsSummary = defineTool({
   name: "ops_logs_summary",
   description:
-    "Start here for log triage: line counts per service and level at or above level_min, plus the top recurring error patterns (ids, numbers and addresses normalised) with first/last seen (within the sample) and one redacted example. Counts cover the window (capped at 7d), patterns the last 24h of it; when that holds more than 5000 lines, patterns come from a sample shared among the busiest services, said in the summary and flagged sampled on each pattern.",
+    "Start here for log triage: line counts per service and level at or above level_min, plus the top recurring error patterns (ids, numbers and addresses normalised) with first/last seen (within the sample) and one redacted example. Counts cover the window (capped at 7d), patterns the last 24h of it; when that holds more than 5000 lines, patterns come from a sample shared across the busiest services (the summary says: patterns sampled across services, newest N of M lines; flagged sampled on each pattern).",
   inputSchema: z.object({
     ...scopeShape,
     level_min: z.enum(LEVELS).default("warn").describe("Lowest level counted (default warn)."),
@@ -73,7 +73,7 @@ export const opsLogsSummary = defineTool({
     }));
     const total = counts.reduce((n, r) => n + r.count, 0);
     const services = new Set(counts.map((r) => `${r.server}/${r.service}`)).size;
-    const notes = [window.clamped ? "window capped at 7d" : "", sampleWindow.clamped ? "patterns from the last 24h" : "", partial ? `patterns from the newest ${sampled} of ${sampleTotal} lines, counts are sampled` : "", groups.skipped > 0 ? `patterns sampled: ${groups.skipped} lines skipped (time budget)` : "", groups.length > top.length ? `${groups.length - top.length} more patterns not shown` : "", counts.length > MAX_COUNT_ROWS ? `${counts.length - MAX_COUNT_ROWS} more service rows not shown` : ""].filter(Boolean);
+    const notes = [window.clamped ? "window capped at 7d" : "", sampleWindow.clamped ? "patterns from the last 24h" : "", partial ? `patterns sampled across services: newest ${sampled} of ${sampleTotal} lines` : "", groups.skipped > 0 ? `patterns sampled: ${groups.skipped} lines skipped (time budget)` : "", groups.length > top.length ? `${groups.length - top.length} more patterns not shown` : "", counts.length > MAX_COUNT_ROWS ? `${counts.length - MAX_COUNT_ROWS} more service rows not shown` : ""].filter(Boolean);
     return {
       summary: `${total} line${total === 1 ? "" : "s"} at ${args.level_min}+ across ${services} service${services === 1 ? "" : "s"}, ${patterns.length} pattern${patterns.length === 1 ? "" : "s"}${notes.length ? ` (${notes.join(", ")})` : ""}`,
       items: [...patterns, ...counts.slice(0, MAX_COUNT_ROWS)],

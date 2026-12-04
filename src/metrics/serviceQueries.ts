@@ -18,14 +18,33 @@ export const stackLevelOnly = (stack: string | undefined, matched: string[]): bo
 
 export const spanSeconds = (window: TimeWindow): number => Math.round((window.to.getTime() - window.from.getTime()) / 1000);
 
-// Containers of the service that started inside the window (instant query at window.to).
+// Container starts inside the window, counted from the start-time values themselves: every change of a series' value is
+// a restart, and a series whose first start time lies inside the window is one more start. Empty when the series is absent.
 export function containerStartsQuery(server: string, service: string, window: TimeWindow): string {
-  const started = `max_over_time(container_start_time_seconds{${eq("server", server)},${eq("service_name", service)}}[${spanSeconds(window)}s])`;
-  return `count(${started} > ${Math.floor(window.from.getTime() / 1000)}) or (count(${started}) * 0)`;
+  const x = `container_start_time_seconds{${eq("server", server)},${eq("service_name", service)}}`;
+  const span = `${spanSeconds(window)}s`;
+  return `((sum(changes(${x}[${span}])) or vector(0)) + (count(min_over_time(${x}[${span}]) > ${Math.floor(window.from.getTime() / 1000)}) or vector(0))) and on() count(max_over_time(${x}[${span}]))`;
 }
 
 // Traefik's default histogram has 0.1 s as its first bucket: a p95 inside it is only known to be below that.
 export const FIRST_BUCKET_S = 0.1;
-export const FIRST_BUCKET_NOTE = "below 100 ms (first histogram bucket, assuming Traefik default buckets): upper bound";
+export const FIRST_BUCKET_LABEL = "below 100 ms (first histogram bucket, assuming Traefik default buckets)";
+export const FIRST_BUCKET_NOTE = `${FIRST_BUCKET_LABEL}: upper bound`;
+// Rates need at least four scrapes in their range to see a counter that moves rarely.
+export const rateRange = (step: number, scrape = 15): string => `${Math.max(step, 4 * scrape)}s`;
 // Interpolating inside the first bucket would invent a precise value: report its upper bound instead.
 export const p95Query = (buckets: string): string => `clamp_min(histogram_quantile(0.95, sum by (le) (${buckets})), ${FIRST_BUCKET_S})`;
+
+// Increase of a counter over the window including series born inside it: Traefik creates code="500" at 1, and increase()
+// never sees the first value of a series. A series is born when it starts small (<= 10) and had no sample in a lookback
+// before the window (at least 6 h, whatever the window): one that returns after a scrape gap is not new.
+const BORN_MAX_FIRST_VALUE = 10;
+const MIN_LOOKBACK_SECONDS = 6 * 3600;
+export function increaseWithBirths(x: string, span: string): string {
+  const lookback = `${Math.max(Number.parseInt(span, 10), MIN_LOOKBACK_SECONDS)}s`;
+  const born = `sum((min_over_time(${x}[${span}]) <= ${BORN_MAX_FIRST_VALUE}) unless ignoring(__name__) last_over_time(${x}[${lookback}] offset ${span}))`;
+  return `((sum(increase(${x}[${span}])) or vector(0)) + (${born} or vector(0)))`;
+}
+
+// Empty when `guard` (the series the question is about) has no sample in the window.
+export const totalQuery = (x: string, guard: string, span: string): string => `(${increaseWithBirths(x, span)} and on() count(max_over_time(${guard}[${span}])))`;

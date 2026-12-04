@@ -45,6 +45,39 @@ test("ops_service_metrics reads the canonical labels, Cadvisor and Traefik serie
   assert.match(textOf(r), /^cpu \(cores\) [▁-█]+ /m);
 });
 
+test("a counter that moves rarely is seen: the rate range spans four scrapes and the window total counts the increments", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "sparse", since: "1h" })).structuredContent?.items as Array<Item & { max: number | null }>;
+  const m = new Map(items.map((i) => [i.metric, i]));
+  assert.ok((m.get("traefik_requests")?.max ?? 0) > 0, "some step sees the increments");
+  near(m.get("traefik_requests_total")?.last, 2, 0.8, "requests over the hour");
+});
+
+test("a 5xx series born inside the window is counted: its first value is not lost to increase()", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "born", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  near(m.get("traefik_5xx_total")?.last, 1, 0.1, "5xx born at 1");
+  assert.ok((m.get("traefik_requests_total")?.last ?? 0) > 100);
+});
+
+test("a counter that returns after a scrape gap is not a new series: 50 000 is not added to the total", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "gappy", since: "30m" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  near(m.get("traefik_requests_total")?.last, 3, 1, "increase of the returning counter");
+});
+
+test("a restart that creates a new series counts as one start", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "swarmy_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  assert.equal(m.get("container_starts")?.last, 1);
+});
+
+test("container starts are counted from start-time changes: two restarts of one series inside the window", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "restarty_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  assert.equal(m.get("container_starts")?.last, 2);
+});
+
 test("server scoping: lab sees its own series and no Traefik data", async () => {
   const { call } = await connect(tools, { prom, now });
   const m = new Map(((await call("ops_service_metrics", { server: "lab", service: "shop_web" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
@@ -58,7 +91,7 @@ test("an unknown service is nulls with notes, not an error", async () => {
   const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "ghost_svc" });
   assert.ok(!r.isError);
   assert.ok((r.structuredContent?.items as Item[]).filter((i) => i.metric !== "container_starts").every((i) => i.last === null && i.note));
-  assert.match(r.structuredContent?.summary as string, /0 of 9 metrics have data/);
+  assert.match(r.structuredContent?.summary as string, /0 of 11 metrics have data/);
 });
 
 test("ops_host_metrics: cpu, load, ram, disks (tmpfs excluded) and the fill prediction", async () => {

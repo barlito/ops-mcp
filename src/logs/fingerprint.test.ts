@@ -251,3 +251,18 @@ test("fingerprinting stays linear at 16 KB and 64 KB", () => {
     assert.ok(performance.now() - t < 3000, `${size}: ${performance.now() - t} ms`);
   }
 });
+
+test("a line cut short by its source stays its own pattern: distinct causes are never merged", () => {
+  const full = `level=error msg="final error sending batch" error="server returned HTTP status 400 Bad Request (400): entry for stream has timestamp too old"`;
+  const cut = `level=error msg="final error sending batch" error="server returned HTTP status 400 Bad Request (400): entry for stream has timest"`;
+  const groups = groupPatterns([full, cut].map((line, i): LogEntry => ({ ns: BigInt(i + 1), server: "s", service: "alloy", level: "error", line })));
+  assert.equal(groups.length, 2);
+});
+
+test("an HTTP-like status after code stays in the pattern, other numbers are still normalised", () => {
+  assert.equal(fingerprint("error code: 400 after 12 tries"), "error code: 400 after <n> tries");
+  assert.notEqual(fingerprint("error code: 400"), fingerprint("error code: 429"));
+  assert.equal(fingerprint("error code=502 on 7"), "error code=502 on <n>");
+  assert.equal(fingerprint("exit code: 12345"), "exit code: <n>");
+  assert.equal(fingerprint("took 400 ms and 400 items"), "took <n> ms and <n> items");
+});

@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { eq } from "../metrics/labels";
+import { rateRange } from "../metrics/serviceQueries";
 import { cpuPct, diskDaysUntilFull, diskUsedPct, ramPct } from "../metrics/nodeQueries";
 import type { PromSeries } from "../metrics/PromClient";
-import { formatMetric, freshness, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds, NO_DATA } from "../metrics/series";
+import { coverageNote, coverageStart, coveredWindow, formatMetric, freshness, scrapeSeconds, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds, NO_DATA } from "../metrics/series";
 import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const inputSchema = z.object({
@@ -25,21 +26,26 @@ const formatItem = (i: Item): string =>
 export const opsHostMetrics = defineTool({
   name: "ops_host_metrics",
   description:
-    "Node metrics of a server over a window of at most 7 days: CPU %, load 1/5/15, RAM %, disk usage per mountpoint with the days left until full at the recent trend (null when it is not filling within a year), and disk I/O. One item per host and metric (per mountpoint for disks), each with min/max/avg/last and a sparkline (max 30 points).",
+    "Node metrics of a server over a window of at most 7 days: CPU %, load 1/5/15, RAM %, disk usage per mountpoint with the days left until full at the recent trend (null when it is not filling within a year), and disk I/O. One item per host and metric (per mountpoint for disks), each with min/max/avg/last and a sparkline (max 30 points). Where the series only start later than the window, stats cover the part with data and the summary says: metrics only from <ts>.",
   inputSchema,
   outputSchema: envelopeSchema(ItemSchema),
   formatItem,
   async handler(args, ctx) {
     resolveServers(ctx.registry, args.server);
-    const window = clampWindow(resolveWindow(args, ctx.now()), MAX_WINDOW_MS);
-    const step = minStepSeconds(window);
-    const range = `${Math.max(step, 60)}s`;
-    const span = (window.to.getTime() - window.from.getTime()) / 1000;
+    const requested = clampWindow(resolveWindow(args, ctx.now()), MAX_WINDOW_MS);
+    const step0 = minStepSeconds(requested);
     const sel = [eq("server", args.server), ...(args.host ? [eq("host_name", args.host)] : [])].join(",");
+    // Stats and steps are computed where the data exists: a series that began recently would otherwise be summarised on a few points.
+    const [start, scrape] = await Promise.all([coverageStart(ctx.prom, `count(node_load1{${sel}})`, requested, step0, ctx.signal), scrapeSeconds(ctx.prom, `node_load1{${sel}}`, requested.to, ctx.signal)]);
+    const window = coveredWindow(requested, start, step0);
+    const step = minStepSeconds(window);
+    const range = rateRange(step, scrape);
+    const span = (window.to.getTime() - window.from.getTime()) / 1000;
+    const partial = coverageNote(start, requested.from, step0);
 
     const perHost = async (metric: string, unit: string, promql: string, byMountpoint = false): Promise<Item[]> => {
       const series: PromSeries[] = await ctx.prom.queryRange(promql, window, step, { signal: ctx.signal });
-      if (series.length === 0) return [{ ...metricItem(metric, unit, undefined, NO_DATA), host: args.host ?? null }];
+      if (series.length === 0) return [{ ...metricItem(metric, unit, undefined, partial ?? NO_DATA), host: args.host ?? null }];
       return series.map((s) => ({ ...metricItem(metric, unit, s, NO_DATA, freshness(window.to, step)), host: s.labels.host_name ?? null, ...(byMountpoint ? { mountpoint: s.labels.mountpoint ?? "" } : {}) }));
     };
 
@@ -60,12 +66,18 @@ export const opsHostMetrics = defineTool({
     ]);
 
     const days = new Map(fill.map((s) => [`${s.labels.host_name}|${s.labels.mountpoint}`, Math.round(s.value * 10) / 10]));
-    const items = groups.flat().map((i): Item => (i.mountpoint === undefined ? i : { ...i, days_until_full: i.last === null ? null : (days.get(`${i.host}|${i.mountpoint}`) ?? null) }));
+    const withNote = (i: Item, note: string): Item => ({ ...i, note: [i.note, note].filter(Boolean).join("; ") });
+    const items = groups.flat().map((i): Item => {
+      const covered = partial && i.last !== null ? withNote(i, partial) : i;
+      if (i.mountpoint === undefined) return covered;
+      const d = i.last === null ? null : (days.get(`${i.host}|${i.mountpoint}`) ?? null);
+      return { ...(d === null && i.last !== null ? withNote(covered, "not filling within a year") : covered), days_until_full: d };
+    });
     const withData = items.filter((i: MetricItem) => i.last !== null).length;
     return {
-      summary: `${args.host ?? args.server}: ${withData} of ${items.length} metrics have data, step ${step}s${window.clamped ? " (window clamped to 7d)" : ""}`,
+      summary: `${args.host ?? args.server}: ${withData} of ${items.length} metrics have data, step ${step}s${requested.clamped ? " (window clamped to 7d)" : ""}${partial ? `; ${partial}` : ""}`,
       items,
-      window: { from: window.from, to: window.to },
+      window: { from: requested.from, to: requested.to },
       scope: { server: args.server },
     };
   },

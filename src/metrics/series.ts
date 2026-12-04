@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { TimeWindow } from "../tools/contract";
-import type { PromSeries } from "./PromClient";
+import { ToolError } from "../tools/contract";
+import type { PromApi, PromSeries } from "./PromClient";
 
 export const MAX_POINTS = 60;
 export const SPARKLINE_POINTS = 30;
@@ -15,7 +16,8 @@ export function minStepSeconds(window: TimeWindow): number {
   return Math.max(SCRAPE_SECONDS, Math.ceil(span / (MAX_POINTS - 1) / SCRAPE_SECONDS) * SCRAPE_SECONDS);
 }
 
-const sig = (v: number): number => Number(v.toPrecision(4));
+// Small values keep 4 significant digits; large ones keep every integer digit and round only the decimals.
+export const sig = (v: number): number => (Math.abs(v) >= 1000 ? Number(v.toFixed(2)) : Number(v.toPrecision(4)));
 
 // Mean of consecutive buckets, to at most `max` values.
 export function downsample(values: number[], max: number): number[] {
@@ -89,12 +91,22 @@ export interface Freshness {
 
 export const freshness = (windowEnd: Date, step: number): Freshness => ({ end: windowEnd.getTime() / 1000, tolerance: step + 2 * SCRAPE_SECONDS });
 
-export function metricItem(metric: string, unit: string, series: PromSeries | undefined, emptyNote = NO_DATA, fresh?: Freshness): MetricItem {
+// Values at or below `value` are only known to be below it (a histogram's first bucket): they are upper bounds.
+export interface Floor {
+  value: number;
+  label: string;
+}
+
+export function metricItem(metric: string, unit: string, series: PromSeries | undefined, emptyNote = NO_DATA, fresh?: Freshness, floor?: Floor): MetricItem {
   const values = series?.points.map(([, v]) => v) ?? [];
   if (values.length === 0) return { metric, unit, ...stats(values), points: [], sparkline: "", note: emptyNote };
+  const clamped = floor ? values.filter((v) => v <= floor.value) : [];
+  const floorNote = clamped.length > 0 ? `${clamped.length} of ${values.length} points ${floor!.label}: upper bounds, so the avg is one too` : undefined;
   const shown = downsample(values, SPARKLINE_POINTS).map(sig);
   const lag = fresh === undefined ? 0 : fresh.end - series!.points[series!.points.length - 1]![0];
-  return { metric, unit, ...stats(values), points: shown, sparkline: sparkline(shown), ...(fresh !== undefined && lag > fresh.tolerance ? { note: `last sample is ${age(lag)} older than the end of the window` } : {}) };
+  const staleNote = fresh !== undefined && lag > fresh.tolerance ? `last sample is ${age(lag)} older than the end of the window` : undefined;
+  const notes = [staleNote, floorNote].filter(Boolean).join("; ");
+  return { metric, unit, ...stats(values), points: shown, sparkline: sparkline(shown), ...(notes ? { note: notes } : {}) };
 }
 
 const fmt = (v: number | null): string => (v === null ? "n/a" : String(v));
@@ -102,4 +114,50 @@ const fmt = (v: number | null): string => (v === null ? "n/a" : String(v));
 export function formatMetric(i: MetricItem): string {
   const parts = [`${i.metric} (${i.unit})`, i.sparkline, `min=${fmt(i.min)} max=${fmt(i.max)} avg=${fmt(i.avg)} last=${fmt(i.last)}`, i.note ? `[${i.note}]` : ""];
   return parts.filter(Boolean).join(" ");
+}
+
+// ---- coverage ----------------------------------------------------------------
+
+// Where a metric starts inside the window (the first sample of a probe query). `start` is undefined when the metric has no
+// data; `unknown` when the probe itself failed, in which case nothing may be concluded from a gap.
+export interface Coverage {
+  start?: Date;
+  unknown: boolean;
+}
+
+export async function coverageStart(prom: PromApi, promql: string, window: TimeWindow, step: number, signal?: AbortSignal): Promise<Coverage> {
+  try {
+    const first = (await prom.queryRange(promql, window, step, { signal }))[0]?.points[0]?.[0];
+    return { ...(first === undefined ? {} : { start: new Date(first * 1000) }), unknown: false };
+  } catch (err) {
+    if (err instanceof ToolError && err.code === "cancelled") throw err;
+    return { unknown: true };
+  }
+}
+
+// The series starts more than two steps after the window does: the window is not covered.
+export const notCovered = (c: Coverage, from: Date, step: number): c is Coverage & { start: Date } => c.start !== undefined && c.start.getTime() > from.getTime() + 2 * step * 1000;
+
+// What to say instead of concluding from a gap: where the data starts, or that coverage could not be checked.
+export function coverageNote(c: Coverage, from: Date, step: number): string | undefined {
+  if (c.unknown) return "coverage unknown";
+  return notCovered(c, from, step) ? `metrics only from ${c.start.toISOString().slice(0, 16)}Z` : undefined;
+}
+
+// The part of the window the data covers: stats and steps are computed there, not on a mostly empty window.
+export function coveredWindow(window: TimeWindow, c: Coverage, step: number): TimeWindow {
+  return notCovered(c, window.from, step) ? { from: c.start, to: window.to } : window;
+}
+
+const DEFAULT_SCRAPE_SECONDS = 15;
+
+// The scrape interval seen in the data (samples per 5 minutes of a probe metric); 15 s when it cannot be read.
+export async function scrapeSeconds(prom: PromApi, selector: string, at: Date, signal?: AbortSignal): Promise<number> {
+  try {
+    const n = (await prom.query(`max(count_over_time(${selector}[300s]))`, at, { signal }))[0]?.value;
+    return n !== undefined && n >= 2 ? Math.min(300, Math.max(5, Math.round(300 / n))) : DEFAULT_SCRAPE_SECONDS;
+  } catch (err) {
+    if (err instanceof ToolError && err.code === "cancelled") throw err;
+    return DEFAULT_SCRAPE_SECONDS;
+  }
 }

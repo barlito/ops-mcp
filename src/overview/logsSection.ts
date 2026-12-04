@@ -9,7 +9,7 @@ const TOP = 5;
 
 const PartSchema = z.object({
   patterns: z.array(z.object({ service: z.string(), level: z.string(), count: z.number(), pattern: z.string() })),
-  // The newest 5000 lines did not cover the window: counts are sampled.
+  // The newest 5000 lines did not cover the window: the counts are a sample.
   sampled: z.boolean().optional(),
   error: z.string().optional(),
 });

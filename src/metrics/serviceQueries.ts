@@ -49,7 +49,11 @@ const MIN_LOOKBACK_SECONDS = 6 * 3600;
 export function increaseWithBirths(x: string, span: string): string {
   const lookback = `${Math.max(Number.parseInt(span, 10), MIN_LOOKBACK_SECONDS)}s`;
   const born = `sum((min_over_time(${x}[${span}]) <= ${BORN_MAX_FIRST_VALUE}) unless ignoring(__name__) last_over_time(${x}[${lookback}] offset ${span}))`;
-  return `((sum(increase(${x}[${span}])) or vector(0)) + (${born} or vector(0)))`;
+  // Without extrapolation: increase() stretches a sparse counter toward the window start. A series without resets counts
+  // last minus first in the window; only a series that reset falls back to increase().
+  const plain = `((last_over_time(${x}[${span}]) - min_over_time(${x}[${span}])) and (resets(${x}[${span}]) == 0))`;
+  const reset = `(increase(${x}[${span}]) and (resets(${x}[${span}]) > 0))`;
+  return `((sum(${plain} or ${reset}) or vector(0)) + (${born} or vector(0)))`;
 }
 
 // Empty when `guard` (the series the question is about) has no sample in the window.

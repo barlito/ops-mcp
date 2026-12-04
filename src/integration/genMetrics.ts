@@ -58,6 +58,9 @@ series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "gapp
 const legacy = { deployment_environment: "test", service: "legacy@swarm", method: "GET", code: "200" };
 series("traefik_service_requests_total", legacy, (t) => 1000 + (t - start) / 10, (t) => t < nowTs - 40 * 60);
 series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "legacy@swarm", method: "GET", code: "200" }, (t) => 1000 + (t - start) / 10, (t) => t >= nowTs - 40 * 60);
+// carapp's shape in prod: a sparse counter that first appears inside the window at 74 and reaches 90 (16 requests). increase() extrapolates
+// it toward the window start and over-counts; the window total must be exactly the difference. Samples every 5 minutes.
+series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "extrap@swarm", method: "GET", code: "200" }, (t) => 74 + Math.floor((t - (nowTs - 53 * 60)) / (3 * 60)), (t) => t >= nowTs - 53 * 60 && t % 300 === 0 && t <= nowTs + 60);
 // A restart that creates a new series (new container id): one start inside the last hour.
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x1"), () => nowTs - 3 * 3600, (t) => t < nowTs - 30 * 60);
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x2"), () => nowTs - 30 * 60, (t) => t >= nowTs - 30 * 60);

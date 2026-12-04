@@ -82,6 +82,15 @@ test("the start of the data is found to the minute on a 7 d window", async () =>
   assert.ok(Math.abs(Date.parse(`${from}:00Z`) - expected) < 3 * 60_000, `${from} vs ${new Date(expected).toISOString()}`);
 });
 
+test("a sparse counter that first appears inside the window is totalled without extrapolation: exactly last minus first", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "extrap", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  const total = m.get("traefik_requests_total")?.last as number;
+  // Samples every 5 minutes from 53 minutes ago: the counter went up by one every 3 minutes, so last - first is an integer of the series.
+  assert.equal(total, Math.round(total), `${total} is a plain difference, not an extrapolated figure`);
+  assert.ok(total >= 14 && total <= 17, `${total}`);
+});
+
 test("a restart that creates a new series counts as one start", async () => {
   const { call } = await connect(tools, { prom, now });
   const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "swarmy_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));

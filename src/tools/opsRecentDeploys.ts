@@ -159,7 +159,7 @@ export const opsRecentDeploys = defineTool({
     }
     const failedDeploys = githubOnly.filter((i) => FAILED_STATUSES.has(i.github?.status ?? "")).length;
     return {
-      summary: `${recent.length} service update${recent.length === 1 ? "" : "s"} in the window${githubOnly.length ? `, ${githubOnly.length} GitHub deployment${githubOnly.length === 1 ? "" : "s"} without a matching Swarm update${failedDeploys ? ` (${failedDeploys} failed)` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed` : ""}${githubNote}`,
+      summary: `${recent.length} service update${recent.length === 1 ? "" : "s"} in the window${githubOnly.length ? `, ${githubOnly.length} GitHub deployment${githubOnly.length === 1 ? "" : "s"} without a matching Swarm update${failedDeploys ? ` (${failedDeploys} failed)` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
       items: [...items, ...githubOnly.slice(0, args.limit)],
       truncated: recent.length > args.limit || githubOnly.length > args.limit,
       window,

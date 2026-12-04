@@ -10,7 +10,7 @@ type Item = z.infer<typeof ItemSchema>;
 export const opsGetService = defineTool({
   name: "ops_get_service",
   description:
-    "Inspect one Swarm service: image and tag, replicas running/desired, last update status (rollback, failure), published ports, routes, placement constraints, resource limits, whitelisted labels, and its 10 most recent tasks with their errors and exit codes. Environment variables and secret values are never returned. Use it to find out why a service is down or what it runs.",
+    "Inspect one Swarm service: image and tag, replicas running/desired, last update status (rollback, failure), published ports, routes, placement constraints, resource limits, whitelisted labels, and its 10 most recent tasks with their errors and exit codes. Environment variables and secret values are never returned. Use it to find out why a service is down or what it runs. Swarm services only: a container started outside Swarm, even one seen in logs, is not inspectable.",
   inputSchema: z.object({
     server: scopeShape.server.unwrap().describe("Server slug (see ops_list_servers)."),
     service: scopeShape.service.unwrap().describe("Full Swarm service name, e.g. carapp_php."),

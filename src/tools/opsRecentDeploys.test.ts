@@ -136,7 +136,8 @@ test("Swarm fields are unchanged and GitHub is additive: without a client the ou
   assert.equal(items.length, 4);
   assert.ok(items.every((i) => i.github === undefined && i.github_only === undefined));
   assert.deepEqual(items[0], { server: "ovh-prod-1", service: "carapp_worker", stack: "carapp", at: "2026-06-01T11:46:00.000Z", state: "completed", image: "barlito/carapp:v1.4.3" });
-  assert.equal(r.structuredContent?.summary, "4 service updates in the window");
+  assert.equal(r.structuredContent?.summary, "4 service updates in the window; GitHub not configured");
+  assert.doesNotMatch((await run(github)).structuredContent?.summary as string, /not configured/);
 });
 
 test("a failing GitHub lookup only costs a note; other repos still fuse", async () => {

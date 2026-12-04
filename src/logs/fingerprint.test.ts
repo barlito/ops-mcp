@@ -252,18 +252,11 @@ test("fingerprinting stays linear at 16 KB and 64 KB", () => {
   }
 });
 
-test("a line cut short by its source counts with the full line when the prefix is long enough", () => {
-  const full = (n: number) => `level=error ts=2026-12-03T10:00:0${n}Z msg="final error sending batch" error="server returned HTTP status 400 Bad Request (400): entry for stream has timestamp too old: 2026-12-03T09:00:00Z, oldest acceptable timestamp is: 2026-12-02T10:00:00Z"`;
-  const cut = `level=error ts=2026-12-03T10:00:05Z msg="final error sending batch" error="server returned HTTP status 400 Bad Request (400): entry for stream has timest"`;
-  const entries = [full(1), full(2), cut].map((line, i): LogEntry => ({ ns: BigInt(i + 1), server: "s", service: "alloy", level: "error", line }));
-  const groups = groupPatterns(entries);
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0]!.count, 3);
-  assert.match(groups[0]!.pattern, /timestamp too old|oldest acceptable/);
-  const short = groupPatterns([{ ns: 1n, server: "s", service: "a", level: "error", line: "disk full on the volume" }, { ns: 2n, server: "s", service: "a", level: "error", line: "disk full on the volume data" }]);
-  assert.equal(short.length, 2);
-  const other = groupPatterns([{ ...entries[0]!, service: "a" }, { ...entries[2]!, service: "b" }]);
-  assert.equal(other.length, 2);
+test("a line cut short by its source stays its own pattern: distinct causes are never merged", () => {
+  const full = `level=error msg="final error sending batch" error="server returned HTTP status 400 Bad Request (400): entry for stream has timestamp too old"`;
+  const cut = `level=error msg="final error sending batch" error="server returned HTTP status 400 Bad Request (400): entry for stream has timest"`;
+  const groups = groupPatterns([full, cut].map((line, i): LogEntry => ({ ns: BigInt(i + 1), server: "s", service: "alloy", level: "error", line })));
+  assert.equal(groups.length, 2);
 });
 
 test("an HTTP-like status after code stays in the pattern, other numbers are still normalised", () => {

@@ -112,31 +112,6 @@ export function distinctDisplay(groups: PatternGroup[]): PatternGroup[] {
   });
 }
 
-const MIN_TRUNCATED_PREFIX = 60;
-const MAX_MERGE_GROUPS = 1500;
-
-// A line cut short by its source (Alloy: `...has timest"`) is the beginning of the full one: when, minus its cut last word,
-// it is a prefix (of at least 60 characters) of another pattern of the same service and level, it counts there.
-function mergeTruncated(groups: PatternGroup[]): PatternGroup[] {
-  if (groups.length > MAX_MERGE_GROUPS) return groups;
-  const out: PatternGroup[] = [];
-  for (const g of [...groups].sort((a, b) => b.full.length - a.full.length)) {
-    const base = g.full.replace(/\S*$/, "").trimEnd();
-    const host = base.length >= MIN_TRUNCATED_PREFIX ? out.find((o) => o.server === g.server && o.service === g.service && o.level === g.level && o.full.length > g.full.length && o.full.startsWith(base)) : undefined;
-    if (!host) {
-      out.push(g);
-      continue;
-    }
-    host.count += g.count;
-    if (g.first < host.first) host.first = g.first;
-    if (g.last > host.last) {
-      host.last = g.last;
-      host.example = g.example;
-    }
-  }
-  return out;
-}
-
 const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 32);
 // Fingerprinting is linear but a flood of very long lines is not free: past the budget the rest is skipped.
 const GROUP_BUDGET_MS = 1500;
@@ -169,5 +144,5 @@ export function groupPatterns(entries: LogEntry[] & { truncated?: boolean }, exa
       }
     }
   }
-  return Object.assign(mergeTruncated([...groups.values()]), { skipped, capped: skipped > 0 || entries.truncated === true });
+  return Object.assign([...groups.values()], { skipped, capped: skipped > 0 || entries.truncated === true });
 }

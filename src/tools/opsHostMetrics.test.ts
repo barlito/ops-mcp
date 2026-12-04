@@ -13,7 +13,7 @@ test("disks carry the days until full parsed from predict_linear, null when not 
   const { call } = await connect([opsHostMetrics], {
     prom: fakeProm({
       queryRange: async (q) => (q.includes("node_filesystem") ? [s({ host_name: "h1", mountpoint: "/" }, [50, 51]), s({ host_name: "h1", mountpoint: "/data" }, [10, 10])] : q.includes("node_load1") && !q.startsWith("count(") ? [s({ host_name: "h1" }, [0.5, 1.5])] : []),
-      query: async (q) => (queries.push(q), [{ labels: { host_name: "h1", mountpoint: "/" }, value: 12.3456 }]),
+      query: async (q) => (q.includes("count_over_time") ? [] : (queries.push(q), [{ labels: { host_name: "h1", mountpoint: "/" }, value: 12.3456 }])),
     }),
   });
   const r = await call("ops_host_metrics", { server: "ovh-prod-1", host: "h1" });

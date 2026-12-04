@@ -3,7 +3,7 @@ import { eq } from "../metrics/labels";
 import { rateRange } from "../metrics/serviceQueries";
 import { cpuPct, diskDaysUntilFull, diskUsedPct, ramPct } from "../metrics/nodeQueries";
 import type { PromSeries } from "../metrics/PromClient";
-import { coverageStart, coveredWindow, formatMetric, freshness, notCovered, onlyFrom, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds, NO_DATA } from "../metrics/series";
+import { coverageNote, coverageStart, coveredWindow, formatMetric, freshness, scrapeSeconds, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds, NO_DATA } from "../metrics/series";
 import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const inputSchema = z.object({
@@ -36,12 +36,12 @@ export const opsHostMetrics = defineTool({
     const step0 = minStepSeconds(requested);
     const sel = [eq("server", args.server), ...(args.host ? [eq("host_name", args.host)] : [])].join(",");
     // Stats and steps are computed where the data exists: a series that began recently would otherwise be summarised on a few points.
-    const start = await coverageStart(ctx.prom, `count(node_load1{${sel}})`, requested, step0, ctx.signal);
+    const [start, scrape] = await Promise.all([coverageStart(ctx.prom, `count(node_load1{${sel}})`, requested, step0, ctx.signal), scrapeSeconds(ctx.prom, `node_load1{${sel}}`, requested.to, ctx.signal)]);
     const window = coveredWindow(requested, start, step0);
     const step = minStepSeconds(window);
-    const range = rateRange(step);
+    const range = rateRange(step, scrape);
     const span = (window.to.getTime() - window.from.getTime()) / 1000;
-    const partial = notCovered(start, requested.from, step0) ? onlyFrom(start) : undefined;
+    const partial = coverageNote(start, requested.from, step0);
 
     const perHost = async (metric: string, unit: string, promql: string, byMountpoint = false): Promise<Item[]> => {
       const series: PromSeries[] = await ctx.prom.queryRange(promql, window, step, { signal: ctx.signal });

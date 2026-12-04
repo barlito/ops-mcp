@@ -53,6 +53,19 @@ test("a counter that moves rarely is seen: the rate range spans four scrapes and
   near(m.get("traefik_requests_total")?.last, 2, 0.8, "requests over the hour");
 });
 
+test("a 5xx series born inside the window is counted: its first value is not lost to increase()", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "born", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  near(m.get("traefik_5xx_total")?.last, 1, 0.1, "5xx born at 1");
+  assert.ok((m.get("traefik_requests_total")?.last ?? 0) > 100);
+});
+
+test("a restart that creates a new series counts as one start", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "swarmy_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  assert.equal(m.get("container_starts")?.last, 1);
+});
+
 test("container starts are counted from start-time changes: two restarts of one series inside the window", async () => {
   const { call } = await connect(tools, { prom, now });
   const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "restarty_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));

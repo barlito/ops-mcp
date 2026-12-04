@@ -6,8 +6,8 @@ import { SAMPLE_LINES } from "../logs/fetch";
 import { distinctDisplay } from "../logs/fingerprint";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
-import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, p95Query, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
-import { coverageStart, minStepSeconds, notCovered, onlyFrom } from "../metrics/series";
+import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, p95Query, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
+import { coverageNote, coverageStart, minStepSeconds } from "../metrics/series";
 import { redactAll } from "../platform/redact/secrets";
 import { resolveTraefikNames } from "./traefikNames";
 import { ToolError, type TimeWindow, defineTool, envelopeSchema, nameParam, parseInstant, resolveServers, scopeShape } from "./contract";
@@ -146,8 +146,9 @@ export const opsDeployImpact = defineTool({
     const prom = (promql: string, w: TimeWindow): Promise<number | null> => ctx.prom.query(promql, w.to, { signal: ctx.signal }).then((s) => s[0]?.value ?? null);
     const { matcher, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service, service);
     const requests = requestsSeries(matcher);
-    const increase = (w: TimeWindow, selectorExtra = ""): string => `sum(increase(traefik_service_requests_total{${matcher}${selectorExtra}}[${spanSeconds(w)}s]))`;
-    const errorRate = (w: TimeWindow): string => `100 * (${increase(w, ',code=~"5.."')} or (${increase(w)} * 0)) / ${increase(w)}`;
+    // Counted with the series born inside the window (Traefik creates code="500" at 1); empty without any traffic.
+    const increase = (w: TimeWindow, selectorExtra = ""): string => totalQuery(`traefik_service_requests_total{${matcher}${selectorExtra}}`, `traefik_service_requests_total{${matcher}}`, `${spanSeconds(w)}s`);
+    const errorRate = (w: TimeWindow): string => `100 * ${increase(w, ',code=~"5.."')} / ${increase(w)}`;
     const p95 = (w: TimeWindow): string => `1000 * ${p95Query(`increase(traefik_service_request_duration_seconds_bucket{${matcher}}[${spanSeconds(w)}s])`)}`;
     // Metrics only exist from some date: a before-window they do not cover says nothing about traffic or starts.
     const whole: TimeWindow = { from: before.from, to: after.to };
@@ -156,8 +157,8 @@ export const opsDeployImpact = defineTool({
       coverageStart(ctx.prom, `count(traefik_service_requests_total{server="${args.server}"})`, whole, coverStep, ctx.signal),
       coverageStart(ctx.prom, `count(container_memory_working_set_bytes{server="${args.server}"})`, whole, coverStep, ctx.signal),
     ]);
-    const trafficMissing = notCovered(trafficStart, before.from, coverStep) ? onlyFrom(trafficStart) : undefined;
-    const containerMissing = notCovered(containerStart, before.from, coverStep) ? onlyFrom(containerStart) : undefined;
+    const trafficMissing = coverageNote(trafficStart, before.from, coverStep);
+    const containerMissing = coverageNote(containerStart, before.from, coverStep);
     const both = <T>(fn: (w: TimeWindow) => Promise<T>): Promise<[T, T]> => Promise.all([fn(before), fn(after)]);
     const failedTasks = async (): Promise<Array<{ at: number; error?: string }>> =>
       (await ctx.cluster(server!).listTasks({ service: args.service }, { signal: ctx.signal })).filter((t) => FAILED_STATES.has(t.state)).map((t) => ({ at: timeOf(t.updated_at), error: t.error }));
@@ -196,8 +197,9 @@ export const opsDeployImpact = defineTool({
     // "No traffic" only when the query answered empty over a covered window; a failed query already carries its own note.
     const traffic = (r: [Reading, Reading]): string | undefined => {
       const empty = r.map((x) => x.value === null && !x.note);
-      const none = trafficMissing && empty.some(Boolean) ? trafficMissing : empty[0] && empty[1] ? `no Traefik traffic for ${names.join(", ")}` : empty[0] ? "no Traefik traffic before the deploy" : empty[1] ? "no Traefik traffic after the deploy" : undefined;
-      return [none, shared].filter(Boolean).join("; ") || undefined;
+      // Where the data does not cover the window, an empty answer is no evidence of an absence.
+      const none = trafficMissing ? undefined : empty[0] && empty[1] ? `no Traefik traffic for ${names.join(", ")}` : empty[0] ? "no Traefik traffic before the deploy" : empty[1] ? "no Traefik traffic after the deploy" : undefined;
+      return [trafficMissing, none, shared].filter(Boolean).join("; ") || undefined;
     };
     const boundSides = latency.flatMap((r, i) => (r.value !== null && r.value <= FIRST_BUCKET_S * 1000 ? [["before", "after"][i]!] : []));
     // The rollout's own containers only fall in the after window when the instant is not past its start.

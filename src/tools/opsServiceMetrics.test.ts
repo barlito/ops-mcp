@@ -40,8 +40,8 @@ test("every query is scoped by label and Traefik is matched on service and stack
     }),
   });
   await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php" });
-  assert.equal(seen.length, 14);
-  for (const q of seen.filter((q) => !q.includes("traefik") && !q.startsWith("count("))) assert.match(q, /server="ovh-prod-1",service_name="carapp_php"/);
+  assert.equal(seen.length, 15);
+  for (const q of seen.filter((q) => !q.includes("traefik") && !q.startsWith("count(") && !q.includes("count_over_time"))) assert.match(q, /server="ovh-prod-1",service_name="carapp_php"/);
   const traefik = seen.filter((q) => q.includes("traefik_service") && !q.startsWith("count("));
   assert.equal(traefik.length, 6);
   for (const q of traefik) assert.match(q, /service=~"(?:[^"\\]|\\.)*@\.\+"[,}]/, q);
@@ -190,17 +190,28 @@ test("the p95 upper-bound note also appears when only the minimum sits on the fi
   assert.match(items.find((i) => i.metric === "traefik_p95_latency")!.note!, /upper bound/);
 });
 
-test("rate ranges span at least four scrapes, and the window totals sit next to the rates", async () => {
+test("rate ranges span four scrapes of the real interval (30 s here, so 120 s), and the window totals sit next to the rates", async () => {
   const seen: string[] = [];
   const { call } = await connect([opsServiceMetrics], {
-    prom: fakeProm({ queryRange: async (q) => (seen.push(q), []), query: async (q) => (seen.push(q), q.includes("increase(") && !q.includes("5..") ? [{ labels: {}, value: 2.0000001 }] : []) }),
+    prom: fakeProm({
+      queryRange: async (q) => (seen.push(q), []),
+      // 10 samples in 5 minutes: a 30 s scrape interval; the totals answer 2.
+      query: async (q) => (seen.push(q), q.includes("count_over_time") ? [{ labels: {}, value: 10 }] : q.includes("increase(") && !q.includes("5..") ? [{ labels: {}, value: 2.0000001 }] : []),
+    }),
   });
   const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "5m" });
-  const rates = seen.filter((q) => q.includes("rate("));
-  assert.ok(rates.length > 0 && rates.every((q) => /\[(?:6\d|[7-9]\d|\d{3,})s\]/.test(q)), rates.join("\n"));
+  const rates = seen.filter((q) => q.includes("rate(") && !q.includes("count_over_time"));
+  assert.ok(rates.length > 0 && rates.every((q) => q.includes("[120s]")), rates.join("\n"));
   const items = r.structuredContent?.items as Array<{ metric: string; last: number | null }>;
   assert.equal(items.find((i) => i.metric === "traefik_requests_total")!.last, 2);
-  assert.ok(seen.some((q) => q.startsWith("sum(increase(traefik_service_requests_total{") && q.includes("[300s]")));
+  assert.ok(seen.some((q) => q.startsWith("(((sum(increase(traefik_service_requests_total{") && q.includes("[300s]") && q.includes("unless ignoring(__name__) last_over_time(")));
+});
+
+test("when the scrape interval cannot be read, rates use four 15 s scrapes", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ queryRange: async (q) => (seen.push(q), []), query: async () => Promise.reject(new Error("down")) }) });
+  await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "5m" });
+  assert.ok(seen.filter((q) => q.includes("rate(")).every((q) => q.includes("[60s]")));
 });
 
 test("when the data starts after the window, stats use the covered part and nothing is concluded from the gap", async () => {
@@ -221,4 +232,12 @@ test("when the data starts after the window, stats use the covered part and noth
   assert.match(r.structuredContent?.summary as string, /; metrics only from 2026-06-01T11:00Z$/);
   assert.ok(items.filter((i) => i.last === null).every((i) => /metrics only from 2026-06-01T11:00Z/.test(i.note ?? "") && !/no Traefik traffic|no data/.test(i.note ?? "")), JSON.stringify(items.map((i) => i.note)));
   assert.ok(steps.every((s) => s === 75), `${steps}`);
+});
+
+test("a failed coverage probe is never taken as covered: the notes say coverage unknown", async () => {
+  const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ queryRange: async (q) => (q.startsWith("count(") ? Promise.reject(new Error("proxy down")) : []) }) });
+  const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php" });
+  const items = r.structuredContent?.items as Array<{ metric: string; last: number | null; note?: string }>;
+  assert.match(r.structuredContent?.summary as string, /; coverage unknown$/);
+  assert.ok(items.filter((i) => i.last === null).every((i) => /coverage unknown/.test(i.note ?? "") && !/no Traefik traffic|no data/.test(i.note ?? "")));
 });

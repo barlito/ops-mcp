@@ -14,10 +14,10 @@ const times: number[] = [];
 for (let t = start; t <= end; t += STEP) times.push(t);
 
 const lines: string[] = [];
-function series(name: string, labels: Record<string, string>, value: (t: number, i: number) => number): void {
+function series(name: string, labels: Record<string, string>, value: (t: number, i: number) => number, exists: (t: number) => boolean = () => true): void {
   const l = Object.entries(labels).map(([k, v]) => `${k}="${v}"`).join(",");
   lines.push(`# TYPE ${name} gauge`);
-  for (const [i, t] of times.entries()) lines.push(`${name}{${l}} ${value(t, i)} ${t}`);
+  for (const [i, t] of times.entries()) if (exists(t)) lines.push(`${name}{${l}} ${value(t, i)} ${t}`);
 }
 
 const GiB = 1024 ** 3;
@@ -47,6 +47,13 @@ const nowTs = end - 30 * 60;
 series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "sparse@swarm", method: "GET", code: "200" }, (t) => (t < nowTs - 50 * 60 ? 7 : t < nowTs - 25 * 60 ? 8 : 9));
 // One series whose start time changes twice (two restarts inside the last hour, same labels).
 series("container_start_time_seconds", container("ovh-prod-1", "restarty_web", "r"), (t) => (t < nowTs - 40 * 60 ? nowTs - 3 * 3600 : t < nowTs - 10 * 60 ? nowTs - 40 * 60 : nowTs - 10 * 60));
+// A 5xx series born inside the window: Traefik creates code="500" at 1, increase() alone would say 0.
+const born = { ...base("ovh-prod-1"), service: "born@swarm", method: "GET" };
+series("traefik_service_requests_total", { ...born, code: "200" }, (t) => 100 + (t - start) / STEP);
+series("traefik_service_requests_total", { ...born, code: "500" }, () => 1, (t) => t >= nowTs - 20 * 60);
+// A restart that creates a new series (new container id): one start inside the last hour.
+series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x1"), () => nowTs - 3 * 3600, (t) => t < nowTs - 30 * 60);
+series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x2"), () => nowTs - 30 * 60, (t) => t >= nowTs - 30 * 60);
 for (const [le, share] of [["0.1", 0.5], ["0.5", 1], ["+Inf", 1]] as const) {
   series("traefik_service_request_duration_seconds_bucket", { ...tf, le }, (_t, i) => i * STEP * 10 * share);
 }

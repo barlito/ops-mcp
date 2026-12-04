@@ -356,3 +356,33 @@ test("container starts are counted from the start-time values: changes plus seri
   assert.equal(starts.length, 2);
   for (const q of starts) assert.match(q, /sum\(changes\(container_start_time_seconds\{server="ovh-prod-1",service_name="carapp_php"\}\[1800s\]\)\).*count\(min_over_time\(container_start_time_seconds\{[^}]*\}\[1800s\]\) > \d+\)/);
 });
+
+test("the traffic note names the partial coverage even when both sides have a reading", async () => {
+  const start = ts - 10 * 60_000;
+  const partial = prom({ rate: [0.1, 3.2], p95: [180, 950], starts: [0, 2] }, []);
+  const withProbe = fakeProm({
+    query: partial.query,
+    queryRange: async (q) => (q.startsWith("count(") ? [{ labels: {}, points: [[start / 1000, 1]] as Array<[number, number]> }] : []),
+  });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: withProbe });
+  const m = metrics(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS }));
+  assert.match(m.get("traefik_5xx")!.note, /metrics only from 2026-06-01T11:20Z/);
+  assert.deepEqual([m.get("traefik_5xx")!.before, m.get("traefik_5xx")!.after], [0.1, 3.2]);
+});
+
+test("a failed coverage probe says coverage unknown instead of concluding no traffic", async () => {
+  const empty = fakeProm({ queryRange: async () => Promise.reject(new Error("down")), query: async (q) => (q.includes("container_start_time_seconds") ? [{ labels: {}, value: 1 }] : []) });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: empty });
+  const m = metrics(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS }));
+  assert.match(m.get("traefik_5xx")!.note, /coverage unknown/);
+  assert.doesNotMatch(m.get("traefik_5xx")!.note, /no Traefik traffic/);
+});
+
+test("request counts include the series born inside the window", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
+  await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
+  const counts = seen.filter((q) => q.includes("sum(increase(traefik_service_requests_total"));
+  assert.ok(seen.some((q) => q.startsWith("100 * (((sum(increase(") && q.includes(") / (((sum(increase(")), "the guards are parenthesised: `and` binds looser than `/`");
+  assert.ok(counts.length >= 4 && counts.every((q) => q.includes("unless ignoring(__name__) last_over_time(") && q.includes("offset 1800s")), counts[0]);
+});

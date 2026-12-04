@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { eq } from "../metrics/labels";
-import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, p95Query, rateRange, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
-import { coverageStart, coveredWindow, type Floor, freshness, NO_DATA, notCovered, onlyFrom, sig, formatMetric, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds } from "../metrics/series";
+import { containerStartsQuery, FIRST_BUCKET_LABEL, FIRST_BUCKET_S, p95Query, rateRange, requestsSeries, spanSeconds, stackLevelOnly, totalQuery } from "../metrics/serviceQueries";
+import { coverageNote, coverageStart, coveredWindow, type Floor, freshness, NO_DATA, scrapeSeconds, sig, formatMetric, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds } from "../metrics/series";
 import { resolveTraefikNames } from "./traefikNames";
 import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
@@ -23,23 +23,24 @@ export const opsServiceMetrics = defineTool({
     const [server] = resolveServers(ctx.registry, args.server);
     const requested = clampWindow(resolveWindow(args, ctx.now()), MAX_WINDOW_MS);
     const step0 = minStepSeconds(requested);
-    const probe = (promql: string): Promise<Date | undefined> => coverageStart(ctx.prom, promql, requested, step0, ctx.signal);
-    const [names_, containerStart, trafficStart] = await Promise.all([
+    const probe = (promql: string) => coverageStart(ctx.prom, promql, requested, step0, ctx.signal);
+    const probeMetric = `container_memory_working_set_bytes{${eq("server", args.server)}}`;
+    const [names_, containerStart, trafficStart, scrape] = await Promise.all([
       resolveTraefikNames(ctx, server!, args.service),
-      probe(`count(container_memory_working_set_bytes{${eq("server", args.server)}})`),
+      probe(`count(${probeMetric})`),
       probe(`count(traefik_service_requests_total{${eq("server", args.server)}})`),
+      scrapeSeconds(ctx.prom, probeMetric, requested.to, ctx.signal),
     ]);
     const { matcher: traefik, stack, names, sharedWith, guessed, sharingUnknown } = names_;
     // Stats and steps are computed where the data exists, not on a mostly empty window.
     const window = coveredWindow(requested, containerStart, step0);
     const step = minStepSeconds(window);
-    const range = rateRange(step);
+    const range = rateRange(step, scrape);
     const span = `${spanSeconds(window)}s`;
     const sel = `${eq("server", args.server)},${eq("service_name", args.service)}`;
     const requests = requestsSeries(traefik);
-    const partial = (start: Date | undefined): string | undefined => (notCovered(start, requested.from, step0) ? onlyFrom(start) : undefined);
-    const containerPartial = partial(containerStart);
-    const trafficPartial = partial(trafficStart);
+    const containerPartial = coverageNote(containerStart, requested.from, step0);
+    const trafficPartial = coverageNote(trafficStart, requested.from, step0);
 
     const noTraffic = trafficPartial ?? `no Traefik traffic for ${names.join(", ")}${guessed ? " (names guessed)" : ""}`;
     const ranged = (metric: string, unit: string, promql: string, emptyNote?: string, floor?: Floor): Promise<MetricItem> =>
@@ -57,8 +58,8 @@ export const opsServiceMetrics = defineTool({
       ranged("traefik_requests", "req/s", `sum(rate(${requests}[${range}]))`, noTraffic),
       ranged("traefik_5xx", "req/s", `sum(rate(traefik_service_requests_total{${traefik},code=~"5.."}[${range}])) or (sum(rate(${requests}[${range}])) * 0)`, noTraffic),
       ranged("traefik_p95_latency", "s", p95Query(`rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])`), noTraffic, { value: FIRST_BUCKET_S, label: FIRST_BUCKET_LABEL }),
-      total("traefik_requests_total", `sum(increase(${requests}[${span}]))`),
-      total("traefik_5xx_total", `sum(increase(traefik_service_requests_total{${traefik},code=~"5.."}[${span}])) or (sum(increase(${requests}[${span}])) * 0)`),
+      total("traefik_requests_total", totalQuery(requests, requests, span)),
+      total("traefik_5xx_total", totalQuery(`traefik_service_requests_total{${traefik},code=~"5.."}`, requests, span)),
       ctx.prom.query(`count by (service) (max_over_time(${requests}[${span}]))`, window.to, { signal: ctx.signal }),
     ]);
 

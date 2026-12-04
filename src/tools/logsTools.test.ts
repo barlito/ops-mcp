@@ -80,6 +80,18 @@ test("ops_logs_context returns lines around the instant, oldest first", async ()
   assert.ok(!r.isError, textOf(r));
   assert.deepEqual(items(r).map((i) => i.line), ["line number 8", "line number 9", "line number 10", "line number 11", "line number 12", "line number 13"]);
   assert.match(textOf(await call("ops_logs_context", { server: "ovh-prod-1", service: "x", ts: "yesterday" })), /ts must be an RFC 3339/);
+  // Both sides hit their cap: the window stops at the outermost lines.
+  assert.deepEqual(env(r).window, { from: new Date(NOW - 13_000).toISOString(), to: new Date(NOW - 8_000 + 1).toISOString() });
+});
+
+test("ops_logs_context reports the span really covered and never a window in the future", async () => {
+  const { call } = await connect([opsLogsContext], { loki: new FakeLoki(lines(21)) });
+  const at = new Date(NOW - 11_000).toISOString();
+  const wide = await call("ops_logs_context", { server: "ovh-prod-1", service: "carapp_php", ts: at, before: 50, after: 50 });
+  assert.equal(env(wide).window.from, new Date(NOW - 11_000 - DAY).toISOString());
+  assert.equal(env(wide).window.to, new Date(NOW).toISOString());
+  const empty = await call("ops_logs_context", { server: "ovh-prod-1", service: "carapp_php", ts: new Date(NOW - 3 * HOUR).toISOString() });
+  assert.ok(Date.parse(env(empty).window.to) <= NOW);
 });
 
 test("ops_logs_summary: counts query, window caps, pattern grouping and size", async () => {

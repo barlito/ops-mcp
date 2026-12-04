@@ -78,6 +78,10 @@ const MAX_LIST = 10;
 const SHORT_ID = 12;
 const SHORT_DIGEST = "sha256:".length + 12;
 const ALLOWED_LABEL_PREFIXES = ["com.docker."];
+// Written once at stack deploy and never refreshed by later updates: it contradicts the live image.
+const STALE_LABELS = new Set(["com.docker.stack.image"]);
+// Docker reports exit code 0 on tasks that have not exited yet.
+const EXITED_STATES = new Set(["complete", "failed", "shutdown", "rejected", "orphaned", "remove"]);
 const TRAEFIK_SERVICE_PORT = /^traefik\.http\.services\.([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.loadbalancer\.server\.port$/;
 const ROUTER_RULE = /^traefik\.(?:http|tcp)\.routers\.(.+)\.rule$/;
 
@@ -104,7 +108,7 @@ export function filterLabels(...sources: Array<Record<string, string> | undefine
   const merged: Record<string, string> = {};
   for (const source of sources) {
     for (const [key, value] of Object.entries(source ?? {})) {
-      if (ALLOWED_LABEL_PREFIXES.some((p) => key.startsWith(p))) merged[key.slice(0, MAX_LABEL_KEY_CHARS)] = redactText(value, MAX_LABEL_CHARS);
+      if (ALLOWED_LABEL_PREFIXES.some((p) => key.startsWith(p)) && !STALE_LABELS.has(key)) merged[key.slice(0, MAX_LABEL_KEY_CHARS)] = redactText(value, MAX_LABEL_CHARS);
     }
   }
   return Object.fromEntries(Object.entries(merged).slice(0, MAX_LABELS));
@@ -260,7 +264,7 @@ export function sanitizeTask(raw: RawTask, serviceNames: ReadonlyMap<string, str
     state: raw.Status?.State ?? "unknown",
     desired_state: raw.DesiredState ?? "unknown",
     ...(raw.Status?.Err ? { error: redactText(raw.Status.Err, MAX_ERROR_CHARS) } : {}),
-    ...(exitCode === undefined ? {} : { exit_code: exitCode }),
+    ...(exitCode === undefined || !EXITED_STATES.has(raw.Status?.State ?? "") ? {} : { exit_code: exitCode }),
     created_at: raw.CreatedAt ?? "",
     updated_at: raw.Status?.Timestamp ?? raw.UpdatedAt ?? "",
   };

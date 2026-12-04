@@ -15,7 +15,7 @@ type Item = z.infer<typeof ItemSchema>;
 
 export const opsLogsContext = defineTool({
   name: "ops_logs_context",
-  description: "Lines logged by one service around an instant (a few before, the line at that instant and a few after), oldest first. Use the ts of a line from ops_logs_query. Lines are redacted and cut to 400 characters.",
+  description: "Lines logged by one service around an instant (a few before, the line at that instant and a few after), oldest first. Use the ts of a line from ops_logs_query. Lines are redacted and cut to 400 characters. The window is the span actually covered (at most a day each side, never past now).",
   inputSchema: z.object({
     server: nameParam.describe("Server slug (see ops_list_servers)."),
     service: nameParam.describe("Full Swarm service name, e.g. carapp_php."),
@@ -34,11 +34,18 @@ export const opsLogsContext = defineTool({
       args.before === 0 ? [] : fetchEntries(loki, { query, start: at - DAY_NS, end: at, limit: args.before, direction: "backward" }),
       fetchEntries(loki, { query, start: at, end: at + DAY_NS, limit: args.after + 1, direction: "forward" }),
     ]);
+    // The window actually covered: a side that hit its line cap stops at its last line, otherwise it spans a day (never past now).
+    const ms = (ns: bigint): number => Number(ns / 1_000_000n);
+    const now = ctx.now().getTime();
+    const oldest = before[before.length - 1];
+    const newest = after[after.length - 1];
+    const to = Math.min(newest && after.length >= args.after + 1 ? ms(newest.ns) + 1 : ms(at + DAY_NS), now);
+    const from = Math.min(oldest && before.length >= args.before ? ms(oldest.ns) : ms(at - DAY_NS), to);
     const items: Item[] = [...before.reverse(), ...after].map((e) => ({ ts: isoNs(e.ns), level: e.level, line: cleanLine(e.line) }));
     return {
       summary: `${items.length} line${items.length === 1 ? "" : "s"} around ${args.ts} in ${args.service}`,
       items,
-      window: { from: new Date(Number((at - DAY_NS) / 1_000_000n)), to: new Date(Number((at + DAY_NS) / 1_000_000n)) },
+      window: { from: new Date(from), to: new Date(to) },
     };
   },
 });

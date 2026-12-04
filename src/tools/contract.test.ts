@@ -461,3 +461,13 @@ test("the audited query is redacted before it is truncated", async () => {
   assert.ok(!q.includes("cccccccc"), q);
   assert.match(q, /REDACTED GitHub token/);
 });
+
+test("a long summary is cut at a word boundary with an ellipsis, within 240 bytes", () => {
+  const long = Array.from({ length: 80 }, (_, i) => `word${i}`).join(" ");
+  const b = buildResult({ summary: long, items: [] }, win, {}, DEFAULT_MAX_BYTES);
+  assert.ok(Buffer.byteLength(b.envelope.summary) <= 240);
+  assert.ok(b.envelope.summary.endsWith("…"));
+  assert.match(b.envelope.summary, /word\d+…$/);
+  assert.ok(long.startsWith(b.envelope.summary.slice(0, -1)));
+  assert.equal(buildResult({ summary: "short one", items: [] }, win, {}, DEFAULT_MAX_BYTES).envelope.summary, "short one");
+});

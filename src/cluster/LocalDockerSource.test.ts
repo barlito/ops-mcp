@@ -118,3 +118,26 @@ test("a proxy refusing an endpoint maps to server_unreachable with the status", 
 test("an aborted signal cancels the call", async () => {
   await rejectsWith(source.listNodes({ signal: AbortSignal.abort() }), "server_unreachable");
 });
+
+test("listTasks orders by creation, a running task first when created together, and a running task has no exit code", async () => {
+  const raw = (id: string, created: string, state: string, updated = created) => ({ ID: id, ServiceID: "svc", CreatedAt: created, Status: { Timestamp: updated, State: state, ContainerStatus: { ExitCode: 0 } } });
+  const tasks = [
+    raw("a-old", "2026-06-01T10:00:00.000Z", "shutdown", "2026-06-01T11:59:00.000Z"),
+    raw("b-failed", "2026-06-01T11:00:00.000Z", "failed"),
+    raw("c-running", "2026-06-01T11:00:00.000Z", "running"),
+    raw("d-new", "2026-06-01T11:30:00.000Z", "starting"),
+  ];
+  const server = createServer((req, res) => {
+    const body = req.url?.startsWith("/tasks") ? tasks : req.url?.startsWith("/services") ? [{ ID: "svc", Spec: { Name: "x_web" } }] : [];
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const src = new LocalDockerSource(`tcp://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const list = await src.listTasks({ service: "x_web" });
+    assert.deepEqual(list.map((t) => t.id), ["d-new", "c-running", "b-failed", "a-old"]);
+    assert.deepEqual(list.map((t) => t.exit_code), [undefined, undefined, 0, 0]);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});

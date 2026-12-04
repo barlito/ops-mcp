@@ -21,7 +21,7 @@ export function overviewTool(sections: OverviewSection<any>[]): ToolDefinition {
   return defineTool({
     name: "ops_overview",
     description:
-      "One-call health summary per server: Swarm nodes, stacks, degraded services (running < desired) and tasks that failed in the window, plus log, metric and alert sections when available. Start here when asked 'is everything fine?' or when investigating, then drill down with ops_list_stacks, ops_get_service or ops_list_tasks. A section that cannot be collected is reported under errors, not as a failure.",
+      "One-call health summary per server: Swarm nodes, stacks, degraded services (running < desired) and tasks that failed in the window, plus log, metric and alert sections when available. Metrics are instantaneous values at the end of the window (cpu is a 5-minute average), not an average over it. Start here when asked 'is everything fine?' or when investigating, then drill down with ops_list_stacks, ops_get_service or ops_list_tasks. A section that cannot be collected is reported under errors, not as a failure.",
     inputSchema: z.object({ server: scopeShape.server, since: scopeShape.since, until: scopeShape.until }),
     outputSchema: envelopeSchema(ItemSchema),
     formatItem: (i: Item) => JSON.stringify(i),

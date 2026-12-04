@@ -122,6 +122,6 @@ export class LocalDockerSource implements ClusterSource {
     return raw
       .map((t) => sanitizeTask(t, serviceNames, nodeNames))
       .filter((t) => filter.state === undefined || t.state === filter.state)
-      .sort((a, b) => timeOf(b.updated_at) - timeOf(a.updated_at) || a.id.localeCompare(b.id));
+      .sort((a, b) => timeOf(b.created_at) - timeOf(a.created_at) || Number(b.state === "running") - Number(a.state === "running") || a.id.localeCompare(b.id));
   }
 }

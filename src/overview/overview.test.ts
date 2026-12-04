@@ -26,7 +26,7 @@ test("metrics: cpu, ram and the fullest disk per server, one failing server does
   const parts = await metricsSection.collect(await ctx({ prom }), registry.servers, window);
   assert.deepEqual(parts.get("ovh-prod-1"), { cpu_pct: 12.3, ram_pct: 55, disk_max_pct: 91.3 });
   assert.deepEqual(parts.get("lab"), { cpu_pct: null, ram_pct: null, disk_max_pct: null, error: "boom http://***@x" });
-  assert.equal(metricsSection.summarize(parts), "ovh-prod-1: cpu 12.3%, ram 55%, disk max 91.3%; lab: cpu n/a, ram n/a, disk max n/a (boom http://***@x)");
+  assert.equal(metricsSection.summarize(parts), "ovh-prod-1 now: cpu 12.3%, ram 55%, disk max 91.3%; lab now: cpu n/a, ram n/a, disk max n/a (boom http://***@x)");
   for (const p of parts.values()) assert.ok(metricsSection.partSchema.safeParse(p).success);
 });
 

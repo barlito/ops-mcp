@@ -56,6 +56,17 @@ test("labels are whitelisted: com.docker.* only", () => {
   );
 });
 
+test("the stale com.docker.stack.image label is dropped", () => {
+  assert.deepEqual(filterLabels({ "com.docker.stack.image": "old:1", "com.docker.stack.namespace": "shop" }), { "com.docker.stack.namespace": "shop" });
+  assert.equal(sanitizeServiceSummary(rawFixtures.inspect).labels["com.docker.stack.image"], undefined);
+});
+
+test("exit_code is only reported once the task has exited", () => {
+  const task = (State: string) => sanitizeTask({ ID: "t", ServiceID: "s", Status: { State, ContainerStatus: { ExitCode: 0 } } }, new Map(), new Map());
+  for (const state of ["running", "starting", "pending", "ready"]) assert.equal(task(state).exit_code, undefined, state);
+  for (const state of ["complete", "failed", "shutdown"]) assert.equal(task(state).exit_code, 0, state);
+});
+
 test("traefik: only router names and hosts survive", () => {
   assert.deepEqual(
     traefikRoutes({

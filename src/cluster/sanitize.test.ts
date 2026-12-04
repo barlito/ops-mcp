@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { REDACTION_CASES } from "../test-support/redactionCases";
-import { failedImage, filterLabels, parseImage, redactArgs, redactText, sanitizeNode, sanitizeServiceDetail, sanitizeServiceSummary, sanitizeTask, sanitizeUpdate, traefikRoutes } from "./sanitize";
+import { failedImage, filterLabels, parseImage, redactArgs, redactText, sanitizeNode, sanitizeServiceDetail, sanitizeServiceSummary, sanitizeTask, sanitizeUpdate, traefikRoutes, traefikServices } from "./sanitize";
 import { groupStacks, isDegraded } from "./swarm";
 import { FIXTURE_SECRETS, rawFixtures } from "../test-support/dockerStub";
 
@@ -157,3 +157,24 @@ test("redactText satisfies the shared redaction table", () => {
     for (const keep of c.keeps ?? []) assert.ok(out.includes(keep), `${c.input} -> ${out}`);
   }
 });
+
+test("traefik service names come from the port label keys only, never from values or other keys", () => {
+  assert.deepEqual(d(), ["shop", "shop-api"]);
+  assert.deepEqual(
+    traefikServices({
+      "traefik.http.services.youlcoin.loadbalancer.server.port": "3000",
+      "traefik.http.services.youlcoin.loadbalancer.healthcheck.path": "/fake-health-secret",
+      "traefik.http.services.bad name.loadbalancer.server.port": "80",
+      "traefik.http.services.a.b.loadbalancer.server.port": "80",
+      "traefik.http.routers.api.service": "fake-router-secret",
+      "traefik.tcp.services.db.loadbalancer.server.port": "5432",
+    }),
+    ["youlcoin"],
+  );
+  assert.deepEqual(traefikServices(undefined), []);
+  assert.ok(!JSON.stringify(sanitizeServiceDetail(rawFixtures.inspect)).includes("fake-svc"));
+});
+
+function d(): string[] {
+  return sanitizeServiceDetail(rawFixtures.inspect).traefik_services;
+}

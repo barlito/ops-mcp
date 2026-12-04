@@ -1,9 +1,11 @@
 import type { TimeWindow } from "../tools/contract";
 import { anyOf, eq } from "./labels";
 
-// Traefik names its services after the traefik.http.services.<name> label: match the Swarm service name,
-// its stack prefix (carapp_php -> carapp) or the auto-generated name (carapp-php).
-export function traefikScope(server: string, service: string): { matcher: string; stack?: string } {
+// Traefik names its services after the traefik.http.services.<name> label. The declared names (read from the
+// Swarm labels) come first and are exact; without them, guess: the Swarm service name, its stack prefix
+// (carapp_php -> carapp) or the auto-generated name (carapp-php).
+export function traefikScope(server: string, service: string, declared: string[] = []): { matcher: string; stack?: string } {
+  if (declared.length > 0) return { matcher: `${eq("server", server)},${anyOf("service", declared, "@.+")}` };
   const stack = service.includes("_") ? service.slice(0, service.indexOf("_")) : undefined;
   const names = [...new Set([service, ...(stack ? [stack] : []), service.replace(/[^a-zA-Z0-9]/g, "-")])];
   return { matcher: `${eq("server", server)},${anyOf("service", names, "@.+")}`, stack };

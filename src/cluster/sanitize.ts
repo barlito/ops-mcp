@@ -78,6 +78,7 @@ const MAX_LIST = 10;
 const SHORT_ID = 12;
 const SHORT_DIGEST = "sha256:".length + 12;
 const ALLOWED_LABEL_PREFIXES = ["com.docker."];
+const TRAEFIK_SERVICE_PORT = /^traefik\.http\.services\.([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.loadbalancer\.server\.port$/;
 const ROUTER_RULE = /^traefik\.(?:http|tcp)\.routers\.(.+)\.rule$/;
 
 // Truncates first: the output is bounded and the regexes never see more than `max` chars.
@@ -119,6 +120,12 @@ export function traefikRoutes(labels: Record<string, string> = {}): Array<{ rout
     routes.push({ router: router.slice(0, 64), hosts: hosts.slice(0, MAX_LIST) });
   }
   return routes;
+}
+
+// Service names only, taken from the keys of the loadbalancer port label: its value is never read.
+export function traefikServices(labels: Record<string, string> = {}): string[] {
+  const names = Object.keys(labels).flatMap((key) => TRAEFIK_SERVICE_PORT.exec(key)?.[1] ?? []);
+  return [...new Set(names)].slice(0, MAX_LIST);
 }
 
 export function parseImage(raw = ""): ImageRef {
@@ -204,6 +211,7 @@ export function sanitizeServiceDetail(raw: RawService, status?: RawService["Serv
       ...(p.PublishMode ? { mode: p.PublishMode } : {}),
     })),
     routes: traefikRoutes(raw.Spec?.Labels).slice(0, MAX_LIST),
+    traefik_services: traefikServices(raw.Spec?.Labels),
     secrets: (container?.Secrets ?? []).flatMap((s) => (s.SecretName ? [s.SecretName.slice(0, 100)] : [])).slice(0, MAX_LIST),
     configs: (container?.Configs ?? []).flatMap((c) => (c.ConfigName ? [c.ConfigName.slice(0, 100)] : [])).slice(0, MAX_LIST),
     ...(container?.Command ? { command: redactArgs(container.Command) } : {}),

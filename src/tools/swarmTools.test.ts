@@ -251,7 +251,7 @@ test("ops_get_service looks the tasks up by the resolved service id", async () =
   const { call } = await connect([opsGetService], {
     cluster: () =>
       stubSource({
-        getService: async () => ({ ...summary({ id: "full-id-123" }), networks: [], constraints: [], ports: [], routes: [], secrets: [], configs: [] }),
+        getService: async () => ({ ...summary({ id: "full-id-123" }), networks: [], constraints: [], ports: [], routes: [], traefik_services: [], secrets: [], configs: [] }),
         listTasks: async (filter) => ((taskFilter = filter), []),
       }),
   });

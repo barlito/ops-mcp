@@ -27,6 +27,7 @@ const detail = (updated = "2026-06-01T11:31:00.000Z", status?: ServiceDetail["up
   constraints: [],
   ports: [],
   routes: [],
+  traefik_services: [],
   secrets: [],
   configs: [],
 });
@@ -233,4 +234,19 @@ test("the container_starts note only claims the rollout containers when the roll
   assert.equal(metrics(await early.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("container_starts")!.note, undefined);
   const onTime = await connect([opsDeployImpact], { cluster: cluster({ status: { state: "completed", started_at: "2026-06-01T11:31:00.000Z" } }), loki: logs(OLD, AFTER), prom: fullProm() });
   assert.match(metrics(await onTime.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("container_starts")!.note, /rollout's own containers/);
+});
+
+test("Traefik series are matched on the service names declared by the labels, then the heuristics", async () => {
+  const seenFor = async (declared: string[] | "unreadable") => {
+    const seen: string[] = [];
+    const base = detail();
+    const source = () => stubSource({ getService: async () => ({ ...base, name: "youl_coin_web", stack: "youl_coin", traefik_services: declared === "unreadable" ? [] : declared }), listTasks: async () => [] });
+    const { call } = await connect([opsDeployImpact], { cluster: source, loki: logs(OLD, AFTER), prom: fullProm(seen) });
+    await call("ops_deploy_impact", { server: "ovh-prod-1", service: "youl_coin_web", ts: TS });
+    return seen.filter((q) => q.includes("traefik_service_requests_total"));
+  };
+  const declared = await seenFor(["youlcoin"]);
+  assert.ok(declared.length > 0 && declared.every((q) => q.includes('service=~"(youlcoin)@.+"')), declared[0]);
+  const guessed = await seenFor("unreadable");
+  assert.ok(guessed.every((q) => q.includes(String.raw`service=~"(youl_coin_web|youl|youl\\-coin\\-web)@.+"`)), guessed[0]);
 });

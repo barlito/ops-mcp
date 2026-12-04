@@ -48,6 +48,8 @@ export const ServiceDetailSchema = ServiceSummarySchema.extend({
   reservations: ResourcesSchema.optional(),
   ports: z.array(z.object({ protocol: z.string(), target: z.number(), published: z.number().optional(), mode: z.string().optional() })),
   routes: z.array(z.object({ router: z.string(), hosts: z.array(z.string()) })),
+  // Names of the Traefik services declared by labels (names only), as they appear in Traefik metrics.
+  traefik_services: z.array(z.string()),
   secrets: z.array(z.string()),
   configs: z.array(z.string()),
   command: z.array(z.string()).optional(),

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { eq } from "../metrics/labels";
 import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly, traefikScope } from "../metrics/serviceQueries";
 import { NO_DATA, formatMetric, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds } from "../metrics/series";
-import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
+import { ToolError, clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const inputSchema = z.object({
   server: nameParam.describe("Server slug (see ops_list_servers)."),
@@ -14,18 +14,27 @@ const inputSchema = z.object({
 export const opsServiceMetrics = defineTool({
   name: "ops_service_metrics",
   description:
-    "Resource metrics of one service over a window of at most 7 days: CPU (cores), memory working set and % of its limit, container starts, network rx/tx, and from Traefik requests/s, 5xx/s and p95 latency. Each metric gives min/max/avg/last and a sparkline (max 30 points). A metric without series is null with a note, not an error. Traefik names its services after the traefik.http.services.<name> label, so its series are matched on the Swarm service name, its stack prefix (carapp_php -> carapp) or the auto-generated name (carapp-php); a note says when only the stack-level Traefik service matched.",
+    "Resource metrics of one service over a window of at most 7 days: CPU (cores), memory working set and % of its limit, container starts, network rx/tx, and from Traefik requests/s, 5xx/s and p95 latency. Each metric gives min/max/avg/last and a sparkline (max 30 points). A metric without series is null with a note, not an error. Traefik names its services after the traefik.http.services.<name> label, so its series are matched on the service names declared by the Swarm labels (traefik.http.services.<name>), or, when the service cannot be read, on the Swarm service name, its stack prefix (carapp_php -> carapp) or the auto-generated name (carapp-php); a note says when only the stack-level Traefik service matched.",
   inputSchema,
   outputSchema: envelopeSchema(MetricItemSchema),
   formatItem: formatMetric,
   async handler(args, ctx) {
-    resolveServers(ctx.registry, args.server);
+    const [server] = resolveServers(ctx.registry, args.server);
     const window = clampWindow(resolveWindow(args, ctx.now()), MAX_WINDOW_MS);
     const step = minStepSeconds(window);
     const range = `${Math.max(step, 60)}s`;
     const span = `${spanSeconds(window)}s`;
     const sel = `${eq("server", args.server)},${eq("service_name", args.service)}`;
-    const { matcher: traefik, stack } = traefikScope(args.server, args.service);
+    // The cluster source is optional here: without it the Traefik names are guessed.
+    const declared = await (async () => {
+      try {
+        return (await ctx.cluster(server!).getService(args.service, { signal: ctx.signal })).traefik_services;
+      } catch (err) {
+        if (err instanceof ToolError && err.code === "cancelled") throw err;
+        return [];
+      }
+    })();
+    const { matcher: traefik, stack } = traefikScope(args.server, args.service, declared);
     const requests = requestsSeries(traefik);
 
     const ranged = (metric: string, unit: string, promql: string, emptyNote?: string): Promise<MetricItem> =>

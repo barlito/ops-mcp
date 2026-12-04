@@ -66,6 +66,22 @@ test("a counter that returns after a scrape gap is not a new series: 50 000 is n
   near(m.get("traefik_requests_total")?.last, 3, 1, "increase of the returning counter");
 });
 
+test("series from before the label change (no server label) never add to the totals of the new ones", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "legacy", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  // The labelled series grows 0.1 per second for 40 minutes: 240, not the 360+ of both shapes together.
+  near(m.get("traefik_requests_total")?.last, 240, 30, "requests of the labelled series only");
+});
+
+test("the start of the data is found to the minute on a 7 d window", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const summary = (await call("ops_host_metrics", { server: "ovh-prod-1", since: "7d" })).structuredContent?.summary as string;
+  const from = /metrics only from (\S+)Z/.exec(summary)![1]!;
+  // The generated data starts 6.5 h before now.
+  const expected = Date.now() - 6.5 * 3600_000;
+  assert.ok(Math.abs(Date.parse(`${from}:00Z`) - expected) < 3 * 60_000, `${from} vs ${new Date(expected).toISOString()}`);
+});
+
 test("a restart that creates a new series counts as one start", async () => {
   const { call } = await connect(tools, { prom, now });
   const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "swarmy_web", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));

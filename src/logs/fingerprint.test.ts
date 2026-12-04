@@ -201,7 +201,7 @@ test("404 scans of NotFoundHttpException collapse to one pattern whatever the UR
   const a = fingerprint(line("https://ytcg.example.com/wp-login.php"));
   assert.equal(a, fingerprint(line("https://ytcg.example.com/.env?x=1")));
   assert.equal(a, fingerprint(line("/admin/config.php")));
-  assert.match(a, /No route found for "GET <url>" \(from <url>\)/);
+  assert.match(a, /No route found for GET <url> \(from <url>\)/);
 });
 
 test("long comma-separated lists collapse, short ones and plain sentences stay", () => {
@@ -265,4 +265,20 @@ test("an HTTP-like status after code stays in the pattern, other numbers are sti
   assert.equal(fingerprint("error code=502 on 7"), "error code=502 on <n>");
   assert.equal(fingerprint("exit code: 12345"), "exit code: <n>");
   assert.equal(fingerprint("took 400 ms and 400 items"), "took <n> ms and <n> items");
+});
+
+test("every quoting of a Symfony 404 gives one pattern per shape, whatever the URL", () => {
+  const shapes: Array<(url: string) => string> = [
+    (u) => `NotFoundHttpException: No route found for "GET ${u}"`,
+    (u) => `NotFoundHttpException: No route found for "GET ${u}" (from "https://ref.example.com/${u.length}")`,
+    (u) => String.raw`{"message":"NotFoundHttpException: "No route found for "GET ${u}"" at /app/x.php line 45"}`,
+    (u) => `request.CRITICAL: NotFoundHttpException: "No route found for "GET ${u}"" at /app/x.php line 144`,
+    (u) => `No route found for "get ${u}"`,
+  ];
+  for (const shape of shapes) {
+    const a = fingerprint(shape("https://doghelp.example.com/wp-login.php"));
+    assert.equal(a, fingerprint(shape("http://1.2.3.4:8080/.env?x=1")), shape("u"));
+    assert.equal(a, fingerprint(shape("/a/b/c.php")), shape("u"));
+    assert.ok(a.includes("<url>"));
+  }
 });

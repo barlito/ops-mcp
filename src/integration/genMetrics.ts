@@ -10,6 +10,8 @@ const HOURS = 7;
 // Ends 30 min ahead so queries at `now` never see the tail of the data (rate() windows would be short).
 const end = Math.floor(Date.now() / 1000 / STEP) * STEP + 30 * 60;
 const start = end - HOURS * 3600;
+// `now` is 30 min before the end of the data.
+const nowTs = end - 30 * 60;
 const times: number[] = [];
 for (let t = start; t <= end; t += STEP) times.push(t);
 
@@ -35,15 +37,14 @@ for (const [server, cores] of [["ovh-prod-1", 0.5], ["lab", 0.4]] as const) {
   series("container_network_transmit_bytes_total", c, (_t, i) => i * STEP * 2000);
 }
 // One container from 3 h ago replaced 20 minutes ago: a single start inside a 1 h window.
-series("container_start_time_seconds", container("ovh-prod-1", "shop_web", "old"), () => end - 3 * 3600);
-series("container_start_time_seconds", container("ovh-prod-1", "shop_web", "new"), () => end - 20 * 60);
+series("container_start_time_seconds", container("ovh-prod-1", "shop_web", "old"), () => nowTs - 3 * 3600);
+series("container_start_time_seconds", container("ovh-prod-1", "shop_web", "new"), () => nowTs - 20 * 60);
 
 // Traefik names the service after the router label (shop@swarm), not the Swarm service.
 const tf = { ...base("ovh-prod-1"), service: "shop@swarm", method: "GET" };
 series("traefik_service_requests_total", { ...tf, code: "200" }, (_t, i) => i * STEP * 9);
 series("traefik_service_requests_total", { ...tf, code: "500" }, (_t, i) => i * STEP * 1);
 // A counter that moves rarely: 7, then 8 (50 min ago), then 9 (25 min ago). `now` is 30 min before the end of the data.
-const nowTs = end - 30 * 60;
 series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "sparse@swarm", method: "GET", code: "200" }, (t) => (t < nowTs - 50 * 60 ? 7 : t < nowTs - 25 * 60 ? 8 : 9));
 // One series whose start time changes twice (two restarts inside the last hour, same labels).
 series("container_start_time_seconds", container("ovh-prod-1", "restarty_web", "r"), (t) => (t < nowTs - 40 * 60 ? nowTs - 3 * 3600 : t < nowTs - 10 * 60 ? nowTs - 40 * 60 : nowTs - 10 * 60));
@@ -53,6 +54,10 @@ series("traefik_service_requests_total", { ...born, code: "200" }, (t) => 100 + 
 series("traefik_service_requests_total", { ...born, code: "500" }, () => 1, (t) => t >= nowTs - 20 * 60);
 // A counter at ~50 000 that vanished for 65 minutes before a 30 minute window and comes back: it is not a new series.
 series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "gappy@swarm", method: "GET", code: "200" }, (t) => 50000 + Math.floor(Math.max(0, t - (nowTs - 30 * 60)) / 600), (t) => t < nowTs - 95 * 60 || t >= nowTs - 30 * 60);
+// The label change: legacy series without `server` until 40 min ago, the same counter with `server` since (it continues).
+const legacy = { deployment_environment: "test", service: "legacy@swarm", method: "GET", code: "200" };
+series("traefik_service_requests_total", legacy, (t) => 1000 + (t - start) / 10, (t) => t < nowTs - 40 * 60);
+series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "legacy@swarm", method: "GET", code: "200" }, (t) => 1000 + (t - start) / 10, (t) => t >= nowTs - 40 * 60);
 // A restart that creates a new series (new container id): one start inside the last hour.
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x1"), () => nowTs - 3 * 3600, (t) => t < nowTs - 30 * 60);
 series("container_start_time_seconds", container("ovh-prod-1", "swarmy_web", "x2"), () => nowTs - 30 * 60, (t) => t >= nowTs - 30 * 60);

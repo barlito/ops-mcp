@@ -268,7 +268,7 @@ test("failing lookups are counted and stop the walk, the rest is reported", asyn
 test("deployments without a Swarm update are capped at 20 with the omitted count, and none is both linked and listed alone", async () => {
   const many: Record<string, GhDeployment[]> = {
     "barlito/carapp": [
-      ...Array.from({ length: 25 }, (_, i) => ghDeployment({ id: 100 + i, ref: `v9.0.${i}`, created_at: `2026-06-01T11:${String(50 - (i % 40)).padStart(2, "0")}:00Z`, status: "failure" })),
+      ...Array.from({ length: 25 }, (_, i) => ghDeployment({ id: 100 + i, ref: `v9.0.${i}`, created_at: `2026-06-01T11:${String(50 - (i % 40)).padStart(2, "0")}:00Z` })),
       ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T11:40:00Z" }),
       ghDeployment({ id: 12, ref: "v1.4.1", created_at: "2026-06-01T11:10:00Z" }),
     ],
@@ -278,7 +278,7 @@ test("deployments without a Swarm update are capped at 20 with the omitted count
   const items = r.structuredContent?.items as Item[];
   const only = items.filter((i) => i.github_only);
   assert.equal(only.length, 20);
-  assert.match(r.structuredContent?.summary as string, /20 GitHub deployments with no current Swarm update in the window \(Swarm keeps only the last update\) \(20 failed\), 6 more not listed/);
+  assert.match(r.structuredContent?.summary as string, /20 GitHub deployments with no current Swarm update in the window \(Swarm keeps only the last update\), 6 more not listed/);
   const linked = new Set(items.filter((i) => !i.github_only && i.github).map((i) => i.github.deployment_id));
   assert.ok(linked.has(10));
   assert.ok(only.every((i) => !linked.has(i.github.deployment_id)));
@@ -437,4 +437,21 @@ test("a slow build: a tag deployment created long before the rollout is not clai
   const r = await (await connect([opsRecentDeploys], { cluster: source, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" , since: "3h" });
   const items = r.structuredContent?.items as Item[];
   assert.deepEqual(items.filter((i) => i.github_only).map((i) => i.github.deployment_id), [9]);
+});
+
+test("failed deployments are always listed, before the other github_only items, beyond the cap and the limit", async () => {
+  const mixed: Record<string, GhDeployment[]> = {
+    "barlito/carapp": [
+      ...Array.from({ length: 25 }, (_, i) => ghDeployment({ id: 100 + i, ref: `v9.0.${i}`, created_at: `2026-06-01T11:${String(50 - i).padStart(2, "0")}:00Z` })),
+      ghDeployment({ id: 300, ref: "v8.0.0", created_at: "2026-06-01T11:05:00Z", status: "failure" }),
+      ghDeployment({ id: 301, ref: "v8.0.1", created_at: "2026-06-01T11:04:00Z", status: "error" }),
+      ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T11:40:00Z" }),
+    ],
+  };
+  const gh: GitHubApi = { recentDeployments: async (repo) => mixed[repo] ?? [], deployment: async () => ghDeployment({ id: 1 }) };
+  const r = await (await connect([opsRecentDeploys], { cluster, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 1 });
+  const only = (r.structuredContent?.items as Item[]).filter((i) => i.github_only);
+  assert.deepEqual(only.slice(0, 2).map((i) => i.github.deployment_id), [300, 301]);
+  assert.equal(only.length, 22);
+  assert.match(r.structuredContent?.summary as string, /22 GitHub deployments .*\(2 failed\), 5 more not listed/);
 });

@@ -427,6 +427,20 @@ test("a real update of the same version is shown as redeployed, same version", a
   assert.match(textOf(r), /redeployed, same version/);
 });
 
+test("same tag with another image digest is not the same version: it reports the new image", async () => {
+  const s = service("carapp_php", "v1.4.3", "2026-06-01T11:45:00.000Z", "carapp");
+  const withDigest = (digest: string) => ({ ...s.image, digest });
+  const source = (previous: ReturnType<typeof withDigest>, current: ReturnType<typeof withDigest>) => () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: "2026-06-01T11:44:00.000Z", completed_at: s.updated_at }, image: current, previous_image: previous }) });
+  const r = await (await connect([opsRecentDeploys], { cluster: source(withDigest("sha256:aaaaaaaaaaaa"), withDigest("sha256:bbbbbbbbbbbb")) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.equal(item!.same_version, undefined);
+  assert.equal(item!.image_change, "same tag, new image (digest sha256:aaaaaaaaaaaa → sha256:bbbbbbbbbbbb)");
+  assert.match(textOf(r), /same tag, new image \(digest sha256:aaaaaaaaaaaa → sha256:bbbbbbbbbbbb\)/);
+  assert.doesNotMatch(textOf(r), /same version/);
+  const same = await (await connect([opsRecentDeploys], { cluster: source(withDigest("sha256:aaaaaaaaaaaa"), withDigest("sha256:aaaaaaaaaaaa")) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  assert.equal((same.structuredContent?.items as Item[])[0]!.same_version, true);
+});
+
 test("a slow build: a tag deployment created long before the rollout is not claimed absent when an unlinked update runs that tag; a previous_image tag still is", async () => {
   const s = service("carapp_php", "v1.4.3", "2026-06-01T11:50:00.000Z");
   const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: "2026-06-01T11:49:00.000Z", completed_at: s.updated_at }, image: s.image, previous_image: { ...s.image, tag: "v1.4.2" } }) });

@@ -15,6 +15,8 @@ const ItemSchema = z.object({
 });
 type Item = z.infer<typeof ItemSchema>;
 
+const URGENT = ["alerts", "swarm"];
+
 type Collected = { section: OverviewSection<any>; parts: Map<string, unknown>; error?: undefined } | { section: OverviewSection<any>; error: string };
 
 export function overviewTool(sections: OverviewSection<any>[]): ToolDefinition {
@@ -47,8 +49,10 @@ export function overviewTool(sections: OverviewSection<any>[]): ToolDefinition {
         }
         return { ...item, ...(Object.keys(errors).length ? { errors } : {}) } as Item;
       });
-      const lines = collected.map((c) => (c.error !== undefined ? `${c.section.name}: unavailable` : c.section.summarize(c.parts)));
-      return { summary: `${servers.length} server${servers.length === 1 ? "" : "s"}; ${lines.join("; ")}`, items, window };
+      // Alert state and degraded services lead: the summary is cut from the end.
+      const priority = (name: string): number => Math.max(0, URGENT.indexOf(name) + 1) || URGENT.length + 1;
+      const lines = [...collected].sort((a, b) => priority(a.section.name) - priority(b.section.name)).map((c) => (c.error !== undefined ? `${c.section.name}: unavailable` : c.section.summarize(c.parts)));
+      return { summary: `${lines.join("; ")}; ${servers.length} server${servers.length === 1 ? "" : "s"}`, items, window };
     },
   });
 }

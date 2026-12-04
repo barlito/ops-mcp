@@ -1,11 +1,41 @@
 import { z } from "zod";
+import { parseImage } from "../cluster/sanitize";
 import { imageLabel, timeOf } from "../cluster/swarm";
-import type { ServiceSummary } from "../cluster/types";
+import type { ImageRef, ServiceSummary, TaskInfo } from "../cluster/types";
 import { type GhDeployment, isTagRef } from "../github/GitHubClient";
-import { bareTag, DeployLinkSchema, linkOf, matchDeployment, ownsImage, resolveRepo, resolveRepoRef, type SwarmFacts } from "../github/fuse";
+import { bareTag, type DeployLink, linkOf, matchDeployment, ownsImage, resolveRepo, resolveRepoRef, type SwarmFacts } from "../github/fuse";
 import { ToolError, defineTool, envelopeSchema, limitParam, resolveServers, resolveWindow, scopeShape } from "./contract";
 import type { ServerEntry } from "../registry";
 import { failureNote, fanOut } from "./fanOut";
+
+// Only what a reader needs to follow up: deployment_id goes to ops_deploy_impact.
+const CompactLinkSchema = z.object({
+  deployment_id: z.number(),
+  kind: z.enum(["deploy", "rollback"]),
+  tag: z.string().optional(),
+  ref: z.string().optional(),
+  status: z.string(),
+  run_url: z.string().optional(),
+});
+const compactLink = ({ deployment_id, kind, tag, ref, status, run_url }: DeployLink): z.infer<typeof CompactLinkSchema> => ({ deployment_id, kind, ...(tag ? { tag } : {}), ...(ref ? { ref } : {}), status, ...(run_url ? { run_url } : {}) });
+
+// Drops the registry host (first path segment holding a dot or a port, or localhost).
+const shortName = (name: string): string => name.replace(/^(?:[^/]*[.:][^/]*|localhost)\//, "");
+const shortImage = (image: ImageRef): string => imageLabel({ ...image, name: shortName(image.name) });
+const shortDigest = (digest: string): string => digest.replace(/^sha256:/, "").slice(0, 12);
+
+const TOUCHED = "touched by the stack deploy, image unchanged";
+
+// Swarm's PreviousSpec is unreliable for some services (workers): the task history tells which image ran before the
+// current one and since when the current one runs (oldest task of the run of current-image tasks).
+function fromTasks(tasks: TaskInfo[], current: string): { previous: ImageRef; since: string } | undefined {
+  const list = tasks.filter((t) => t.image !== undefined);
+  const first = list.findIndex((t) => t.image === current);
+  if (first < 0) return undefined;
+  const prev = list.findIndex((t, i) => i > first && t.image !== current);
+  if (prev < 0) return undefined;
+  return { previous: parseImage(list[prev]!.image), since: list[prev - 1]!.created_at };
+}
 
 const ItemSchema = z.object({
   server: z.string(),
@@ -24,7 +54,8 @@ const ItemSchema = z.object({
   same_version: z.literal(true).optional(),
   // The tag did not change but the image behind it did.
   image_change: z.string().optional(),
-  github: DeployLinkSchema.optional(),
+  note: z.string().optional(),
+  github: CompactLinkSchema.optional(),
   github_only: z.literal(true).optional(),
   // The repository is the stack name, not a label or registry entry.
   repo_guess: z.literal(true).optional(),
@@ -33,6 +64,7 @@ type Item = z.infer<typeof ItemSchema>;
 
 // Updates looked up per call, in batches; the rest of the window is only counted.
 const MAX_LOOKUPS = 150;
+const DEFAULT_LIMIT = 30;
 const BATCH = 10;
 // A service Swarm touched this long after its update completed was not necessarily deployed again.
 const TOUCH_MS = 60_000;
@@ -58,15 +90,15 @@ interface Looked {
   start: number;
 }
 
-const gh = (d: Item["github"]): string => (d ? ` [github #${d.deployment_id} ${d.kind} ${d.tag ?? d.ref ?? "?"} ${d.sha} ${d.status}${d.creator ? ` by ${d.creator}` : ""}${d.run_url ? ` ${d.run_url}` : ""}]` : "");
+const gh = (d: Item["github"]): string => (d ? ` [github #${d.deployment_id} ${d.kind} ${d.tag ?? d.ref ?? "?"} ${d.status}${d.run_url ? ` ${d.run_url}` : ""}]` : "");
 
 export const opsRecentDeploys = defineTool({
   name: "ops_recent_deploys",
   description:
-    "List the services updated in the window (newest first) with `at` (when Swarm last touched the service, the end of the rollout), `started_at` (start of the rollout: pass it as ts to ops_deploy_impact) and their update state (completed, rollback_completed, paused), message, and the image before and after. Use it to answer 'what changed recently' when something started failing. Swarm keeps only the last update of each service. A service whose previous_image equals its image (same tag and digest) was touched by a stack deploy of the same version: with an update state it is shown as same_version (redeployed, same version), without one it is hidden as unchanged. Same tag but another digest is reported in image_change (same tag, new image), never as same_version. Updates that changed nothing (same image and no update state, or a rollout that completed before the window and was only touched by Swarm since) are hidden and counted in the summary unless they match a GitHub deployment; include_unchanged=true lists them. A rollout that completed inside the window is listed with at = its completion even if Swarm touched the service later. Updates beyond limit are only counted: narrow since/until to see them. After an automatic rollback Swarm restores the old spec and forgets the failed one: image is then the restored version and failed_image the version that failed, taken from recent failed tasks. previous_image is the image before the update otherwise (also after a manual rollback). When GitHub Deployments are configured, each update carries the matching production deployment in `github` (deployment_id for ops_deploy_impact, tag, short sha, status, run_url, creator; kind rollback when it was a swarm-rollback run (a branch ref in a repo that also deploys tags); a deployment from a branch carries ref and the running image tag, since its tag comes from Swarm), and production deployments of the window with no current Swarm update in the window are listed after the Swarm updates (failed ones always, first in the list; at most 20 of the others, the summary counts the rest) with github_only, `repo` and no image or service: Swarm keeps only the last update of a service, so an older successful deploy also appears there; look at the status (failure or error means the deploy itself failed, possibly before reaching Swarm).",
-  inputSchema: z.object({ server: scopeShape.server, since: scopeShape.since, until: scopeShape.until, limit: limitParam(20, 50), include_unchanged: z.boolean().default(false).describe("Also list updates whose image did not change and that carry no update state (hidden and counted in the summary by default).") }),
+    "List the services updated in the window (newest first) with `at` (when Swarm last touched the service, the end of the rollout), `started_at` (start of the rollout: pass it as ts to ops_deploy_impact) and their update state (completed, rollback_completed, paused), message, and the image before and after. Use it to answer 'what changed recently' when something started failing. Swarm keeps only the last update of each service. previous_image comes from the service task history when it shows an earlier image (Swarm's own record is unreliable for workers), with started_at the start of the current image. A service whose previous_image equals its image (same tag and digest) was touched by a stack deploy of the same version: with an update state it is shown as same_version (redeployed, same version), without one it is hidden as unchanged. Same tag but another digest is reported in image_change (same tag, new image), never as same_version. Updates that changed nothing (same image and no update state, or a rollout that completed before the window and was only touched by Swarm since) are hidden and counted in the summary unless they match a GitHub deployment; include_unchanged=true lists them. A rollout that completed inside the window is listed with at = its completion even if Swarm touched the service later. Updates beyond limit are only counted: narrow since/until to see them. After an automatic rollback Swarm restores the old spec and forgets the failed one: image is then the restored version and failed_image the version that failed, taken from recent failed tasks. previous_image is the image before the update otherwise (also after a manual rollback). When GitHub Deployments are configured, each update carries the matching production deployment in `github` (deployment_id for ops_deploy_impact, tag, status, run_url; kind rollback when it was a swarm-rollback run (a branch ref in a repo that also deploys tags); a deployment from a branch carries ref and the running image tag, since its tag comes from Swarm), and production deployments of the window with no current Swarm update in the window are listed after the Swarm updates (failed ones always, first in the list; at most 20 of the others, the summary counts the rest) with github_only, `repo` and no image or service: Swarm keeps only the last update of a service, so an older successful deploy also appears there; look at the status (failure or error means the deploy itself failed, possibly before reaching Swarm).",
+  inputSchema: z.object({ server: scopeShape.server, since: scopeShape.since, until: scopeShape.until, limit: limitParam(DEFAULT_LIMIT, 50), include_unchanged: z.boolean().default(false).describe("Also list updates whose image did not change and that carry no update state (hidden and counted in the summary by default).") }),
   outputSchema: envelopeSchema(ItemSchema),
-  formatItem: (d: Item) => `${d.at}${d.started_at ? ` (started ${d.started_at})` : ""} ${d.server} ${d.service ?? d.repo} ${d.previous_image ? `${d.previous_image} -> ` : ""}${d.image ?? "(no matching current Swarm update)"}${d.state ? ` ${d.state}` : ""}${d.failed_image ? ` (failed: ${d.failed_image})` : ""}${d.same_version ? " (redeployed, same version)" : ""}${d.image_change ? ` (${d.image_change})` : ""}${d.message ? ` "${d.message}"` : ""}${gh(d.github)}`,
+  formatItem: (d: Item) => `${d.at}${d.started_at ? ` (started ${d.started_at})` : ""} ${d.server} ${d.service ?? d.repo} ${d.previous_image ? `${d.previous_image} -> ` : ""}${d.image ?? "(no matching current Swarm update)"}${d.state ? ` ${d.state}` : ""}${d.failed_image ? ` (failed: ${d.failed_image})` : ""}${d.note ? ` (${d.note})` : ""}${d.same_version ? " (redeployed, same version)" : ""}${d.image_change ? ` (${d.image_change})` : ""}${d.message ? ` "${d.message}"` : ""}${gh(d.github)}`,
   async handler(args, ctx) {
     const window = resolveWindow(args, ctx.now());
     const { ok, failed } = await fanOut(ctx, resolveServers(ctx.registry, args.server), (source) => source.listServices({}, { signal: ctx.signal }));
@@ -74,8 +106,19 @@ export const opsRecentDeploys = defineTool({
     const candidates = ok
       .flatMap(({ server, value }) => value.filter((s) => timeOf(s.updated_at) >= window.from.getTime()).map((s) => ({ server, service: s })))
       .sort((a, b) => timeOf(b.service.updated_at) - timeOf(a.service.updated_at) || a.server.slug.localeCompare(b.server.slug) || a.service.name.localeCompare(b.service.name));
+    const byServer = new Map(ok.map(({ server, value }) => [server.slug, value]));
     const lookup = async ({ server, service }: (typeof candidates)[number]): Promise<Looked> => {
-      const update = await ctx.cluster(server).serviceUpdateHistory(service.id, { signal: ctx.signal });
+      const source = ctx.cluster(server);
+      const spec = await source.serviceUpdateHistory(service.id, { signal: ctx.signal });
+      let tasks: TaskInfo[] | undefined;
+      try {
+        tasks = await source.listTasks({ service: service.name }, { signal: ctx.signal, known: { services: byServer.get(server.slug) ?? [], nodes: [] } });
+      } catch (err) {
+        if (err instanceof ToolError && err.code === "cancelled") throw err;
+      }
+      const rolledBack = spec.update_status?.state.startsWith("rollback") ?? false;
+      const history = tasks && !rolledBack ? fromTasks(tasks, imageLabel(spec.image)) : undefined;
+      const update = history ? { ...spec, previous_image: history.previous } : spec;
       const status = update.update_status;
       const completed = status?.completed_at ? timeOf(status.completed_at) : undefined;
       // Swarm touches services without deploying them: a rollout completed inside the window is the deploy (at = completion),
@@ -92,14 +135,15 @@ export const opsRecentDeploys = defineTool({
         service: update.service,
         ...(update.stack === undefined ? {} : { stack: update.stack }),
         at: touchedLater && !untouched ? status!.completed_at! : update.updated_at,
-        ...(status?.started_at && !untouched ? { started_at: status.started_at } : {}),
+        ...(!untouched && (status?.started_at ?? history?.since) ? { started_at: status?.started_at ?? history!.since } : {}),
         ...(status ? { state: status.state } : {}),
         ...(status?.message ? { message: status.message } : {}),
-        image: imageLabel(update.image),
-        ...(update.previous_image ? { previous_image: imageLabel(update.previous_image) } : {}),
-        ...(update.failed_image ? { failed_image: imageLabel(update.failed_image) } : {}),
-        ...(newDigest ? { image_change: `same tag, new image (digest ${before} → ${after})` } : oneSided ? { image_change: "same tag, digest unknown on one side" } : {}),
+        image: shortImage(update.image),
+        ...(update.previous_image ? { previous_image: shortImage(update.previous_image) } : {}),
+        ...(update.failed_image ? { failed_image: shortImage(update.failed_image) } : {}),
+        ...(newDigest ? { image_change: `same tag, new image (digest ${shortDigest(before!)} → ${shortDigest(after!)})` } : oneSided ? { image_change: "same tag, digest unknown on one side" } : {}),
         ...(status && sameTag && !newDigest && !oneSided ? { same_version: true as const } : {}),
+        ...(!status && !untouched && update.previous_image !== undefined && JSON.stringify(update.previous_image) === JSON.stringify(update.image) ? { note: TOUCHED } : {}),
       };
       const facts = {
         images: [update.image, ...(update.failed_image ? [update.failed_image] : [])],
@@ -134,7 +178,7 @@ export const opsRecentDeploys = defineTool({
     looked.splice(0, looked.length, ...looked.filter((l) => inWindow(l.item.at) || (l.item.started_at !== undefined && inWindow(l.item.started_at))));
     const updateCount = looked.length + lookupFailures + notLooked;
     const keyOf = (i: { server: string; service?: string }): string => `${i.server}/${i.service}`;
-    const links = new Map<string, NonNullable<Item["github"]>>();
+    const links = new Map<string, DeployLink>();
     const matched = new Set<number>();
     const guessedRepos = new Set<string>();
     const githubOnly: Item[] = [];
@@ -193,7 +237,7 @@ export const opsRecentDeploys = defineTool({
         for (const d of deployments) {
           if (matched.has(d.id) || !inWindow(d.created_at) || (isTagRef(d.ref) && running.get(repo)?.has(bareTag(d.ref)))) continue;
           const { server, stack } = repos.get(repo)!;
-          listed.push({ server, repo, ...(stack === undefined ? {} : { stack }), at: d.created_at, github: linkOf(d), github_only: true, ...(repos.get(repo)!.guess ? { repo_guess: true as const } : {}) });
+          listed.push({ server, repo, ...(stack === undefined ? {} : { stack }), at: d.created_at, github: compactLink(linkOf(d)), github_only: true, ...(repos.get(repo)!.guess ? { repo_guess: true as const } : {}) });
         }
       }
       listed.sort((a, b) => timeOf(b.at) - timeOf(a.at));
@@ -207,7 +251,7 @@ export const opsRecentDeploys = defineTool({
     const withLinks = looked.map((l): Item => {
       const key = keyOf(l.item);
       const github = links.get(key);
-      return github ? { ...l.item, github, ...(guessedRepos.has(key) ? { repo_guess: true as const } : {}) } : l.item;
+      return github ? { ...l.item, github: compactLink(github), ...(guessedRepos.has(key) ? { repo_guess: true as const } : {}) } : l.item;
     });
     const visible = withLinks
       .filter((i, n) => args.include_unchanged || !looked[n]!.unchanged || i.github !== undefined)
@@ -218,7 +262,7 @@ export const opsRecentDeploys = defineTool({
     const failedDeploys = failedOnly.length;
     const listedOnly = failedOnly.length + githubOnly.length;
     const cut = [
-      overLimit ? `${overLimit} more updates over limit, narrow since/until` : "",
+      overLimit ? `${overLimit} more updates not shown, raise limit or narrow since/until` : "",
       notLooked ? `${notLooked} updates not looked up (max ${MAX_LOOKUPS}), use server= or since` : "",
     ].filter(Boolean);
     return {

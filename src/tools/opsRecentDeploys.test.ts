@@ -78,15 +78,12 @@ test("attaches the GitHub deployment with the same tag; failed deployments first
     deployment_id: 10,
     kind: "deploy",
     tag: "v1.4.3",
-    sha: "9fceb02",
     status: "success",
     run_url: "https://github.com/barlito/carapp/actions/runs/10",
-    creator: "github-actions[bot]",
-    created_at: "2026-06-01T11:40:00Z",
   });
   const only = items[0]!;
   assert.deepEqual([only.github.tag, only.github.status, only.image, only.stack], ["v1.4.4", "failure", undefined, "carapp"]);
-  assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items.find((i) => i.service === "shop_web")!.github, tag: "v2.0.1", ref: "main", creator: "github-actions", sha: "9fceb02", kind: "rollback" });
+  assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items.find((i) => i.service === "shop_web")!.github, tag: "v2.0.1", ref: "main", kind: "rollback" });
   assert.equal(r.structuredContent?.summary, "1 failed deploy; 4 service updates in the window, 2 GitHub deployments with no current Swarm update in the window (Swarm keeps only the last update)");
   assert.match(textOf(r), /barlito\/carapp \(no matching current Swarm update\)/);
 });
@@ -253,7 +250,7 @@ test("every update fits one page up to the limit, same-millisecond ones included
   assert.equal(all.structuredContent?.next_cursor, undefined);
   const cut = await (await connect([opsRecentDeploys], { cluster: source(same) })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 3 });
   assert.equal((cut.structuredContent?.items as Item[]).length, 3);
-  assert.match(cut.structuredContent?.summary as string, /4 more updates over limit, narrow since\/until/);
+  assert.match(cut.structuredContent?.summary as string, /4 more updates not shown, raise limit or narrow since\/until/);
   assert.equal(cut.structuredContent?.truncated, true);
 });
 
@@ -435,8 +432,8 @@ test("same tag with another image digest is not the same version: it reports the
   const r = await (await connect([opsRecentDeploys], { cluster: source(withDigest("sha256:aaaaaaaaaaaa"), withDigest("sha256:bbbbbbbbbbbb")) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
   const [item] = r.structuredContent?.items as Item[];
   assert.equal(item!.same_version, undefined);
-  assert.equal(item!.image_change, "same tag, new image (digest sha256:aaaaaaaaaaaa → sha256:bbbbbbbbbbbb)");
-  assert.match(textOf(r), /same tag, new image \(digest sha256:aaaaaaaaaaaa → sha256:bbbbbbbbbbbb\)/);
+  assert.equal(item!.image_change, "same tag, new image (digest aaaaaaaaaaaa → bbbbbbbbbbbb)");
+  assert.match(textOf(r), /same tag, new image \(digest aaaaaaaaaaaa → bbbbbbbbbbbb\)/);
   assert.doesNotMatch(textOf(r), /same version/);
   const same = await (await connect([opsRecentDeploys], { cluster: source(withDigest("sha256:aaaaaaaaaaaa"), withDigest("sha256:aaaaaaaaaaaa")) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
   assert.equal((same.structuredContent?.items as Item[])[0]!.same_version, true);
@@ -495,4 +492,60 @@ test("same tag with a digest on one side only is neither same_version nor silent
   const [item] = r.structuredContent?.items as Item[];
   assert.equal(item!.same_version, undefined);
   assert.equal(item!.image_change, "same tag, digest unknown on one side");
+});
+
+const task = (image: string, created: string) => ({ id: `t-${created}`, service: "carapp_message_worker", image, state: "running", desired_state: "running", created_at: created, updated_at: created });
+const workerSource = (tasks: ReturnType<typeof task>[], calls: unknown[][] = []) => () => {
+  const s = service("carapp_message_worker", "v1.5.0", minute(45), "carapp");
+  return stubSource({
+    listServices: async () => [s],
+    // Swarm's PreviousSpec is unreliable for workers: it says the image did not change.
+    serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, image: s.image, previous_image: s.image }),
+    listTasks: async (...args) => (calls.push(args), tasks),
+  });
+};
+
+test("a worker's previous_image and start come from its task history, not from PreviousSpec", async () => {
+  const calls: unknown[][] = [];
+  const tasks = [task("barlito/carapp:v1.5.0", minute(40)), task("barlito/carapp:v1.5.0", minute(30)), task("barlito/carapp:v1.4.9", minute(10))];
+  const r = await (await connect([opsRecentDeploys], { cluster: workerSource(tasks, calls) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.deepEqual([item!.service, item!.image, item!.previous_image, item!.started_at], ["carapp_message_worker", "barlito/carapp:v1.5.0", "barlito/carapp:v1.4.9", minute(30)]);
+  assert.equal(calls.length, 1);
+});
+
+test("a worker whose tasks all run the current image is touched, image unchanged", async () => {
+  const tasks = [task("barlito/carapp:v1.5.0", minute(40)), task("barlito/carapp:v1.5.0", minute(30))];
+  const { call } = await connect([opsRecentDeploys], { cluster: workerSource(tasks) });
+  assert.equal(((await call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[]).length, 0);
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.equal(item!.note, "touched by the stack deploy, image unchanged");
+  assert.match(textOf(r), /touched by the stack deploy, image unchanged/);
+});
+
+test("a failing task lookup falls back to the Swarm data", async () => {
+  const s = service("carapp_php", "v1.4.3", minute(45), "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed" }, image: s.image, previous_image: { name: s.image.name, tag: "v1.4.1" } }), listTasks: async () => Promise.reject(new ToolError("server_unreachable", "x")) });
+  const [item] = (await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[];
+  assert.equal(item!.previous_image, "barlito/carapp:v1.4.1");
+});
+
+test("items are compact: registry dropped, short digests, minimal github link", async () => {
+  const s = { ...service("carapp_php", "v1.4.3", minute(45), "carapp"), image: { name: "registry.example.com:5000/barlito/carapp", tag: "v1.4.3", digest: "sha256:bbbbbbbbbbbb" } };
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed" }, image: s.image, previous_image: { ...s.image, digest: "sha256:aaaaaaaaaaaa" } }), listTasks: async () => [] });
+  const r = await (await connect([opsRecentDeploys], { cluster: source, github, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const item = (r.structuredContent?.items as Item[]).find((i) => i.service === "carapp_php")!;
+  assert.equal(item.image, "barlito/carapp:v1.4.3");
+  assert.equal(item.image_change, "same tag, new image (digest aaaaaaaaaaaa → bbbbbbbbbbbb)");
+  assert.deepEqual(Object.keys(item.github).sort(), ["deployment_id", "kind", "run_url", "status", "tag"]);
+});
+
+test("the default limit is 30, and the cut says how many are not shown and how to see them", async () => {
+  const source = many(40, () => false);
+  const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  assert.equal((r.structuredContent?.items as Item[]).length, 30);
+  assert.match(r.structuredContent?.summary as string, /10 more updates not shown, raise limit or narrow since\/until/);
+  const bytes = await (await connect([opsRecentDeploys], { cluster: many(40, () => false) })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 50, max_bytes: 1024 });
+  assert.match(bytes.structuredContent?.summary as string, /max_bytes \(up to 49152\)/);
 });

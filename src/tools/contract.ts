@@ -21,7 +21,7 @@ export const MAX_MAX_BYTES = 48 * 1024;
 export const DEFAULT_SINCE = "1h";
 const MAX_CURSOR_CHARS = 2048;
 // Small enough that a 0-item envelope (summary, scope of 3 x 128 chars, window) always fits the 1 KB minimum cap.
-const MAX_SUMMARY_BYTES = 240;
+const MAX_SUMMARY_BYTES = 480;
 const AUDIT_QUERY_CHARS = 256;
 
 // ---- errors ----------------------------------------------------------------
@@ -242,7 +242,8 @@ export function buildResult<T>(
   formatItem: (item: T) => string = (i) => JSON.stringify(i),
 ): BuiltResult<T> {
   const items = redactDeep(reply.items);
-  const baseSummary = cutSummary(redactAll(reply.summary), MAX_SUMMARY_BYTES);
+  // A quarter of a tiny cap at most, so a 0-item envelope still fits the 1 KB minimum.
+  const baseSummary = cutSummary(redactAll(reply.summary), Math.min(MAX_SUMMARY_BYTES, Math.floor(maxBytes / 4) - 16));
   const win = { from: (reply.window ?? window).from.toISOString(), to: (reply.window ?? window).to.toISOString() };
 
   const render = (kept: number) => {
@@ -253,7 +254,8 @@ export function buildResult<T>(
       if (typeof reply.next_cursor === "function") cursor = reply.next_cursor(kept);
       else if (!cut) cursor = reply.next_cursor;
     }
-    const summary = cut ? `${baseSummary} (showing ${kept} of ${items.length}, capped at ${maxBytes} bytes)` : baseSummary;
+    const hint = maxBytes < MAX_MAX_BYTES ? `raise max_bytes (up to ${MAX_MAX_BYTES}) or narrow the window` : "narrow the window";
+    const summary = cut ? `${baseSummary} (showing ${kept} of ${items.length}, capped at ${maxBytes} bytes; ${hint})` : baseSummary;
     const envelope: Envelope<T> = { summary, items: items.slice(0, kept), truncated, ...(cursor ? { next_cursor: cursor } : {}), window: win, scope: reply.scope ?? scope };
     const text = [summary, ...envelope.items.map(formatItem), ...(truncated ? [`[truncated${cursor ? `, next_cursor: ${cursor}` : ""}]`] : [])].join("\n");
     const size = bytes(JSON.stringify(envelope));

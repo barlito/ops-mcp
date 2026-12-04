@@ -24,6 +24,8 @@ export const ServiceSummarySchema = z.object({
   running: z.number(),
   image: ImageRefSchema,
   labels: z.record(z.string(), z.string()),
+  // Names of the Traefik services declared by labels (names only), as they appear in Traefik metrics.
+  traefik_services: z.array(z.string()),
   created_at: z.string(),
   updated_at: z.string(),
 });

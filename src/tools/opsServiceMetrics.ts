@@ -2,6 +2,7 @@ import { z } from "zod";
 import { eq } from "../metrics/labels";
 import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly, traefikScope } from "../metrics/serviceQueries";
 import { NO_DATA, formatMetric, MAX_WINDOW_MS, metricItem, MetricItemSchema, type MetricItem, minStepSeconds } from "../metrics/series";
+import { resolveTraefikNames } from "./traefikNames";
 import { clampWindow, nameParam, defineTool, envelopeSchema, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const inputSchema = z.object({
@@ -14,20 +15,21 @@ const inputSchema = z.object({
 export const opsServiceMetrics = defineTool({
   name: "ops_service_metrics",
   description:
-    "Resource metrics of one service over a window of at most 7 days: CPU (cores), memory working set and % of its limit, container starts, network rx/tx, and from Traefik requests/s, 5xx/s and p95 latency. Each metric gives min/max/avg/last and a sparkline (max 30 points). A metric without series is null with a note, not an error. Traefik names its services after the traefik.http.services.<name> label, so its series are matched on the Swarm service name, its stack prefix (carapp_php -> carapp) or the auto-generated name (carapp-php); a note says when only the stack-level Traefik service matched.",
+    "Resource metrics of one service over a window of at most 7 days: CPU (cores), memory working set and % of its limit, container starts, network rx/tx, and from Traefik requests/s, 5xx/s and p95 latency. Each metric gives min/max/avg/last and a sparkline (max 30 points). A metric without series is null with a note, not an error. Traefik names its services after the traefik.http.services.<name> label, so its series are matched on the service names declared by the Swarm labels (traefik.http.services.<name>), or, when the service cannot be read, on the Swarm service name, its stack prefix (carapp_php -> carapp) or the auto-generated name (carapp-php); a note says when only the stack-level Traefik service matched.",
   inputSchema,
   outputSchema: envelopeSchema(MetricItemSchema),
   formatItem: formatMetric,
   async handler(args, ctx) {
-    resolveServers(ctx.registry, args.server);
+    const [server] = resolveServers(ctx.registry, args.server);
     const window = clampWindow(resolveWindow(args, ctx.now()), MAX_WINDOW_MS);
     const step = minStepSeconds(window);
     const range = `${Math.max(step, 60)}s`;
     const span = `${spanSeconds(window)}s`;
     const sel = `${eq("server", args.server)},${eq("service_name", args.service)}`;
-    const { matcher: traefik, stack } = traefikScope(args.server, args.service);
+    const { matcher: traefik, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service);
     const requests = requestsSeries(traefik);
 
+    const noTraffic = `no Traefik traffic for ${names.join(", ")}${guessed ? " (names guessed)" : ""}`;
     const ranged = (metric: string, unit: string, promql: string, emptyNote?: string): Promise<MetricItem> =>
       ctx.prom.queryRange(promql, window, step, { signal: ctx.signal }).then((series) => metricItem(metric, unit, series[0], emptyNote, window.to.getTime() / 1000 - step));
 
@@ -38,14 +40,20 @@ export const opsServiceMetrics = defineTool({
       ctx.prom.query(containerStartsQuery(args.server, args.service, window), window.to, { signal: ctx.signal }).then((s) => restartItem(s[0]?.value)),
       ranged("network_rx", "B/s", `sum(rate(container_network_receive_bytes_total{${sel}}[${range}]))`),
       ranged("network_tx", "B/s", `sum(rate(container_network_transmit_bytes_total{${sel}}[${range}]))`),
-      ranged("traefik_requests", "req/s", `sum(rate(${requests}[${range}]))`, "no Traefik traffic for this service name"),
-      ranged("traefik_5xx", "req/s", `sum(rate(traefik_service_requests_total{${traefik},code=~"5.."}[${range}])) or (sum(rate(${requests}[${range}])) * 0)`, "no Traefik traffic for this service name"),
-      ranged("traefik_p95_latency", "s", `histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])))`, "no Traefik traffic for this service name"),
+      ranged("traefik_requests", "req/s", `sum(rate(${requests}[${range}]))`, noTraffic),
+      ranged("traefik_5xx", "req/s", `sum(rate(traefik_service_requests_total{${traefik},code=~"5.."}[${range}])) or (sum(rate(${requests}[${range}])) * 0)`, noTraffic),
+      ranged("traefik_p95_latency", "s", `histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])))`, noTraffic),
       ctx.prom.query(`count by (service) (max_over_time(${requests}[${span}]))`, window.to, { signal: ctx.signal }),
     ]);
 
     const matchedServices = matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []));
-    const shared = (i: MetricItem): MetricItem => (stackLevelOnly(stack, matchedServices) && i.last !== null && !i.note ? { ...i, note: `Traefik service ${matchedServices.join(", ")} is shared by the whole stack` } : i);
+    const traefikNotes = [
+      stackLevelOnly(stack, matchedServices) ? `Traefik service ${matchedServices.join(", ")} is shared by the whole stack` : "",
+      sharedWith.length ? `Traefik service names also declared by ${sharedWith.join(", ")}` : "",
+      sharingUnknown ? "other services' Traefik names could not be checked" : "",
+      guessed ? "Traefik names guessed" : "",
+    ].filter(Boolean);
+    const shared = (i: MetricItem): MetricItem => (traefikNotes.length && i.last !== null ? { ...i, note: [...(i.note ? [i.note] : []), ...traefikNotes].join("; ") } : i);
     const all = [cpu, memory, memoryPct, restarts, rx, tx, shared(rps), shared(errors), shared(p95)];
     const withData = all.filter((i) => i.last !== null).length;
     // The generic "not running / not scraped" hint only makes sense when nothing at all was found.

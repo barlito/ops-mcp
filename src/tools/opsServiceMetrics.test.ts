@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { PromSeries } from "../metrics/PromClient";
-import { connect, fakeProm, textOf } from "../test-support/mcp";
+import { connect, fakeProm, stubSource, textOf } from "../test-support/mcp";
 import { opsServiceMetrics } from "./opsServiceMetrics";
 
 const series = (values: number[]): PromSeries => ({ labels: {}, points: values.map((v, i): [number, number] => [1780315200 - (values.length - i) * 75, v]) });
@@ -71,7 +71,7 @@ test("a note says when only the stack-level Traefik service matched", async () =
   assert.match(stackLevel.find((i) => i.metric === "traefik_requests")?.note ?? "", /carapp@swarm is shared by the whole stack/);
   assert.equal(stackLevel.find((i) => i.metric === "cpu")?.note, "no data for this metric");
   const exact = await run(["carapp_php@swarm"]);
-  assert.equal(exact.find((i) => i.metric === "traefik_requests")?.note, undefined);
+  assert.equal(exact.find((i) => i.metric === "traefik_requests")?.note, "Traefik names guessed");
 });
 
 test("a stale last sample is flagged", async () => {
@@ -102,4 +102,52 @@ test("a service name that is not a plain name is refused before any query", asyn
   const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ queryRange: async () => ((queried = true), []) }) });
   assert.ok((await call("ops_service_metrics", { server: "ovh-prod-1", service: 'carapp_php"} or up{a="' })).isError);
   assert.equal(queried, false);
+});
+
+test("the declared Traefik service name is the matcher, the heuristics only when the service cannot be read", async () => {
+  const seenWith = async (getService: () => Promise<unknown>) => {
+    const seen: string[] = [];
+    const { call } = await connect([opsServiceMetrics], {
+      cluster: () => stubSource({ getService: getService as never }),
+      prom: fakeProm({ queryRange: async (q) => (seen.push(q), []), query: async (q) => (seen.push(q), []) }),
+    });
+    const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" });
+    assert.ok(!r.isError);
+    return seen.filter((q) => q.includes("traefik_service"));
+  };
+  const declared = await seenWith(async () => ({ traefik_services: ["youlcoin", "youlcoin-api"] }));
+  assert.equal(declared.length, 4);
+  for (const q of declared) assert.ok(q.includes(String.raw`service=~"(youlcoin|youlcoin\\-api)@.+"`), q);
+  for (const failing of [async () => { throw new Error("proxy down"); }, async () => ({ traefik_services: [] })]) {
+    const guessed = await seenWith(failing);
+    for (const q of guessed) assert.ok(q.includes(String.raw`service=~"(youl_coin_web|youl|youl\\-coin\\-web)@.+"`), q);
+  }
+});
+
+test("Traefik notes name the queried services, the other services declaring them, and guessed names", async () => {
+  const sum = (name: string, traefik: string[]) => ({ id: name, name, mode: "replicated", desired: 1, running: 1, image: { name: "x" }, labels: {}, traefik_services: traefik, created_at: "", updated_at: "" });
+  const prom = fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) });
+  const run = async (traefik: string[], others: string[]) => {
+    const { call } = await connect([opsServiceMetrics], {
+      cluster: () => stubSource({ getService: (async () => ({ ...sum("youl_coin_web", traefik), networks: [] })) as never, listServices: async () => [sum("youl_coin_web", traefik), ...others.map((o) => sum(o, traefik))] }),
+      prom,
+    });
+    return (await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  };
+  const shared = await run(["youlcoin"], ["youl_coin_worker"]);
+  assert.match(shared.find((i) => i.metric === "traefik_requests")!.note!, /also declared by youl_coin_worker/);
+  const alone = await run(["youlcoin"], []);
+  assert.equal(alone.find((i) => i.metric === "traefik_requests")!.note, undefined);
+  const guessed = await run([], []);
+  assert.match(guessed.find((i) => i.metric === "traefik_requests")!.note!, /Traefik names guessed/);
+});
+
+test("a note says when the other services could not be listed to check name sharing", async () => {
+  const detail = { traefik_services: ["youlcoin"], networks: [] };
+  const { call } = await connect([opsServiceMetrics], {
+    cluster: () => stubSource({ getService: (async () => detail) as never, listServices: async () => Promise.reject(new Error("proxy down")) }),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "traefik_requests")!.note!, /could not be checked/);
 });

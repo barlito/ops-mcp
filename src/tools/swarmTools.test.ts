@@ -52,7 +52,7 @@ test("ops_list_stacks resolves the project from the registry and flags degraded 
     { server: "ovh-prod-1", stack: "obs", project: "observability-stack", services: 1, state: "running", degraded: [], images: ["grafana/alloy:v1.4.0"], last_update: "2026-04-01T10:00:00.000Z" },
     { server: "ovh-prod-1", stack: "shop", project: null, services: 2, state: "degraded", degraded: ["shop_web 0/1"], images: ["ghcr.io/barlito/shop:1.4.2", "ghcr.io/barlito/shop:1.5.0"], last_update: "2026-06-01T11:42:10.552Z" },
   ]);
-  assert.match(r.structuredContent?.summary as string, /^2 stacks, 1 degraded; failed: lab$/);
+  assert.match(r.structuredContent?.summary as string, /^2 Swarm stacks \(non-Swarm containers not listed\), 1 degraded; failed: lab$/);
 });
 
 test("ops_list_stacks fails when the only targeted server is down", async () => {
@@ -77,6 +77,7 @@ test("ops_get_service reports an unknown service", async () => {
   const r = await call("ops_get_service", { server: "ovh-prod-1", service: "nope" });
   assert.ok(r.isError);
   assert.match(textOf(r), /not_found/);
+  assert.match(textOf(r), /Containers outside Swarm .* are not inspectable/);
 });
 
 function tasksSource(count: number) {
@@ -131,6 +132,7 @@ test("ops_recent_deploys lists updates in the window, newest first, with before/
     service: "shop_web",
     stack: "shop",
     at: "2026-06-01T11:42:10.552Z",
+    started_at: "2026-06-01T11:40:02.001Z",
     state: "rollback_completed",
     message: "rollback completed; password=[REDACTED]",
     image: "ghcr.io/barlito/shop:1.4.2",
@@ -203,6 +205,7 @@ const summary = (over: Partial<ServiceSummary>): ServiceSummary => ({
   running: 1,
   image: { name: "app", tag: "1" },
   labels: {},
+  traefik_services: [],
   created_at: "2026-06-01T11:00:00.000Z",
   updated_at: "2026-06-01T11:30:00.000Z",
   ...over,
@@ -224,7 +227,7 @@ test("ops_recent_deploys skips a service removed meanwhile and notes other looku
   const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
   assert.ok(!r.isError);
   assert.deepEqual(items(r).map((d) => d.service), ["a_ok"]);
-  assert.match(r.structuredContent?.summary as string, /; 1 lookup failed$/);
+  assert.match(r.structuredContent?.summary as string, /; 1 lookup failed; GitHub not configured$/);
 });
 
 test("ops_list_stacks does not read inherited keys of stack_projects", async () => {
@@ -264,4 +267,13 @@ test("ops_overview caps the lists it embeds and keeps their totals", async () =>
   const { call } = await connect([overviewTool([swarmSection])], { cluster: () => stubSource({ listNodes: async () => nodes, listServices: async () => many, listTasks: async () => [] }) });
   const swarm = items(await call("ops_overview", { server: "ovh-prod-1" }))[0]?.swarm;
   assert.deepEqual([swarm.degraded_total, swarm.degraded_services.length, swarm.nodes.not_ready_total, swarm.nodes.not_ready.length], [40, 10, 30, 10]);
+});
+
+test("ops_overview lists failed tasks newest update first, whatever order the source returns", async () => {
+  const task = (id: string, updated: string) => ({ id, service: id, state: "failed", desired_state: "shutdown", created_at: "2026-06-01T11:00:00.000Z", updated_at: updated });
+  const { call } = await connect([overviewTool([swarmSection])], {
+    cluster: () => stubSource({ listNodes: async () => [], listServices: async () => [], listTasks: async () => [task("old", "2026-06-01T11:10:00.000Z"), task("new", "2026-06-01T11:50:00.000Z"), task("mid", "2026-06-01T11:30:00.000Z")] }),
+  });
+  const failed = items(await call("ops_overview", { server: "ovh-prod-1" }))[0]?.swarm.failed_tasks as Array<{ service: string }>;
+  assert.deepEqual(failed.map((t) => t.service), ["new", "mid", "old"]);
 });

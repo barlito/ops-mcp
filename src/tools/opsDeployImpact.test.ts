@@ -27,6 +27,7 @@ const detail = (updated = "2026-06-01T11:31:00.000Z", status?: ServiceDetail["up
   constraints: [],
   ports: [],
   routes: [],
+  traefik_services: [],
   secrets: [],
   configs: [],
 });
@@ -112,7 +113,7 @@ test("a rollback deployment has no tag of its own: the version comes from Swarm"
   const github = { recentDeployments: async () => [], deployment: async () => ghDeployment({ id: 9, ref: "main", created_at: "2026-06-01T11:29:00Z", creator: "github-actions" }) };
   const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs([], [], ts + 60_000), prom: fullProm(), github });
   const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 9 });
-  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3 /);
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3: /);
 });
 
 test("a deploy less than a window ago shortens both windows and says so", async () => {
@@ -121,7 +122,7 @@ test("a deploy less than a window ago shortens both windows and says so", async 
   const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:45:00Z" });
   assert.ok(!r.isError, textOf(r));
   assert.deepEqual(r.structuredContent?.window, { from: "2026-06-01T11:30:00.000Z", to: "2026-06-01T12:00:00.000Z" });
-  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3 \(after-window partial: 15 of 30 min\): errors/);
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3: errors.*\(after-window partial: 15 of 30 min\)$/);
   assert.ok(Buffer.byteLength(r.structuredContent?.summary as string) <= 240);
 });
 
@@ -175,10 +176,10 @@ test("after a Swarm rollback the instant is the deployment, the version is the f
   const github = { recentDeployments: async () => [], deployment: async () => ghDeployment({ id: 4, ref: "v1.5.0", created_at: "2026-06-01T11:29:00Z" }) };
   const c = await connect([opsDeployImpact], { cluster: cluster({ status, tag: "v1.4.2" }), loki: logs(OLD, AFTER, Date.parse("2026-06-01T11:29:00Z")), prom: fullProm(), github });
   const r = await c.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 4 });
-  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.5\.0 \(Swarm rolled back to v1\.4\.2\): errors/);
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.5\.0: errors.*\(Swarm rolled back to v1\.4\.2\)$/);
   assert.equal((r.structuredContent?.window as { from: string }).from, "2026-06-01T10:59:00.000Z");
   const byTs = await c.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
-  assert.match(byTs.structuredContent?.summary as string, /^carapp_php \(Swarm rolled back to v1\.4\.2\): /);
+  assert.match(byTs.structuredContent?.summary as string, /^carapp_php: .*\(Swarm rolled back to v1\.4\.2\)$/);
 });
 
 test("a sample capped at 5000 lines is flagged and a window under one minute is refused", async () => {
@@ -193,6 +194,122 @@ test("a deploy_id of a branch deployment is labelled with the running image tag"
   const github = { recentDeployments: async () => [], deployment: async () => ghDeployment({ id: 5, ref: "master", rollback: false, created_at: "2026-06-01T11:29:00Z" }) };
   const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER, ts + 60_000), prom: fullProm(), github });
   const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 5 });
-  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3 /);
+  assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3: /);
   assert.doesNotMatch(r.structuredContent?.summary as string, /rolled back/);
+});
+
+test("a ts inside the current rollout is moved to its start and the summary says so", async () => {
+  const start = Date.parse("2026-06-01T11:28:00Z");
+  const status = { state: "completed", started_at: "2026-06-01T11:28:00.000Z", completed_at: "2026-06-01T11:31:00.000Z" };
+  const { call } = await connect([opsDeployImpact], { cluster: cluster({ status }), loki: logs(OLD, AFTER, start), prom: prom({ rate: [0.1, 3.2], p95: [180, 950], starts: [0, 2] }, [], start) });
+  const inside = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:31:00Z" });
+  assert.deepEqual(inside.structuredContent?.window, { from: "2026-06-01T10:58:00.000Z", to: "2026-06-01T11:58:00.000Z" });
+  assert.match(inside.structuredContent?.summary as string, /ts inside the rollout: using its start 2026-06-01T11:28:00Z/);
+  const exact = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:28:00Z" });
+  assert.doesNotMatch(exact.structuredContent?.summary as string, /inside the rollout/);
+  const outside = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:32:00Z" });
+  assert.doesNotMatch(outside.structuredContent?.summary as string, /inside the rollout/);
+  assert.equal((outside.structuredContent?.window as { from: string }).from, "2026-06-01T11:04:00.000Z");
+});
+
+test("the Traefik note names the side without traffic, and none appears when both have data", async () => {
+  const oneSided = fakeProm({
+    query: async (q, at) => {
+      if (q.startsWith("count by (service)")) return [{ labels: { service: "carapp_php@docker" }, value: 1 }];
+      if (q.includes("container_start_time_seconds")) return [{ labels: {}, value: 1 }];
+      return at.getTime() > ts ? [{ labels: {}, value: 2 }] : [];
+    },
+  });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: oneSided });
+  const m = metrics(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS }));
+  assert.match(m.get("traefik_5xx")!.note, /no Traefik traffic before the deploy/);
+  assert.doesNotMatch(m.get("traefik_5xx")!.note, /for this service name/);
+  const full = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: fullProm() });
+  assert.doesNotMatch(metrics(await full.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("traefik_5xx")!.note ?? "", /no Traefik traffic/);
+});
+
+test("the container_starts note only claims the rollout containers when the rollout starts in the after window", async () => {
+  const status = { state: "completed", started_at: "2026-06-01T11:00:00.000Z", completed_at: "2026-06-01T11:05:00.000Z" };
+  const early = await connect([opsDeployImpact], { cluster: cluster({ status }), loki: logs(OLD, AFTER), prom: fullProm() });
+  assert.equal(metrics(await early.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("container_starts")!.note, undefined);
+  const onTime = await connect([opsDeployImpact], { cluster: cluster({ status: { state: "completed", started_at: "2026-06-01T11:31:00.000Z" } }), loki: logs(OLD, AFTER), prom: fullProm() });
+  assert.match(metrics(await onTime.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("container_starts")!.note, /rollout's own containers/);
+});
+
+test("Traefik series are matched on the service names declared by the labels, then the heuristics", async () => {
+  const seenFor = async (declared: string[] | "unreadable") => {
+    const seen: string[] = [];
+    const base = detail();
+    const source = () => stubSource({ getService: async () => ({ ...base, name: "youl_coin_web", stack: "youl_coin", traefik_services: declared === "unreadable" ? [] : declared }), listTasks: async () => [] });
+    const { call } = await connect([opsDeployImpact], { cluster: source, loki: logs(OLD, AFTER), prom: fullProm(seen) });
+    await call("ops_deploy_impact", { server: "ovh-prod-1", service: "youl_coin_web", ts: TS });
+    return seen.filter((q) => q.includes("traefik_service_requests_total"));
+  };
+  const declared = await seenFor(["youlcoin"]);
+  assert.ok(declared.length > 0 && declared.every((q) => q.includes('service=~"(youlcoin)@.+"')), declared[0]);
+  const guessed = await seenFor("unreadable");
+  assert.ok(guessed.every((q) => q.includes(String.raw`service=~"(youl_coin_web|youl|youl\\-coin\\-web)@.+"`)), guessed[0]);
+});
+
+test("snapping a ts to the rollout start depends on how the rollout ended", async () => {
+  const run = async (status: ServiceDetail["update_status"], at: string, updated?: string) => {
+    const { call } = await connect([opsDeployImpact], { cluster: cluster({ status, updated }), loki: logs([], []), prom: fullProm() });
+    const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: at });
+    return { moved: /inside the rollout/.test(r.structuredContent?.summary as string), from: (r.structuredContent?.window as { from: string } | undefined)?.from };
+  };
+  const paused = { state: "paused", started_at: "2026-06-01T11:00:00.000Z" };
+  assert.equal((await run(paused, "2026-06-01T11:20:00Z", "2026-06-01T11:50:00.000Z")).moved, true);
+  assert.equal((await run(paused, "2026-06-01T11:45:00Z", "2026-06-01T11:50:00.000Z")).moved, false);
+  const updating = { state: "updating", started_at: "2026-06-01T11:50:00.000Z" };
+  assert.equal((await run(updating, "2026-06-01T11:55:00Z", "2026-06-01T11:50:00.000Z")).moved, true);
+  const noEnd = { state: "completed", started_at: "2026-06-01T11:00:00.000Z" };
+  assert.equal((await run(noEnd, "2026-06-01T11:20:00Z", "2026-06-01T11:00:00.000Z")).moved, false);
+  const done = { state: "completed", started_at: "2026-06-01T11:28:00.000Z", completed_at: "2026-06-01T11:31:00.000Z" };
+  assert.equal((await run(done, "2026-06-01T11:31:04Z")).moved, true);
+  assert.equal((await run(done, "2026-06-01T11:31:10Z")).moved, false);
+  const rollback = { state: "rollback_completed", started_at: "2026-06-01T11:28:00.000Z", completed_at: "2026-06-01T11:31:00.000Z" };
+  const rolled = await run(rollback, "2026-06-01T11:30:00Z");
+  assert.deepEqual([rolled.moved, rolled.from], [false, "2026-06-01T11:00:00.000Z"]);
+});
+
+test("no Traefik traffic is concluded only from an empty answer, never from a failed query", async () => {
+  const failing = fakeProm({
+    query: async (q, at) => {
+      if (q.startsWith("count by (service)")) return [];
+      if (q.includes("traefik") && at.getTime() > ts) throw new ToolError("backend_unavailable", "Prometheus is unreachable.");
+      return q.includes("container_start_time_seconds") ? [{ labels: {}, value: 1 }] : [];
+    },
+  });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: failing });
+  const note = metrics(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("traefik_5xx")!.note as string;
+  assert.match(note, /Prometheus is unreachable/);
+  assert.match(note, /no Traefik traffic before the deploy/);
+  assert.doesNotMatch(note, /no Traefik traffic after/);
+});
+
+test("notes name the Traefik services queried, those shared with other services, and guessed names", async () => {
+  const base = detail();
+  const shared = () =>
+    stubSource({
+      getService: async () => ({ ...base, traefik_services: ["youlcoin"] }),
+      listServices: async () => [{ ...base, traefik_services: ["youlcoin"] }, { ...base, name: "youl_coin_worker", traefik_services: ["youlcoin"] }],
+      listTasks: async () => [],
+    });
+  const empty = fakeProm({ query: async (q) => (q.includes("container_start_time_seconds") ? [{ labels: {}, value: 1 }] : []) });
+  const a = metrics(await (await connect([opsDeployImpact], { cluster: shared, loki: logs(OLD, AFTER), prom: empty })).call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("traefik_5xx")!.note as string;
+  assert.match(a, /no Traefik traffic for youlcoin/);
+  assert.match(a, /also declared by youl_coin_worker/);
+  assert.doesNotMatch(a, /guessed/);
+  const b = metrics(await (await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: empty })).call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("traefik_5xx")!.note as string;
+  assert.match(b, /Traefik names guessed/);
+});
+
+test("new patterns are compared on the full fingerprint, so two causes behind a long common prefix are told apart", async () => {
+  const prefix = "request handler context ".repeat(12);
+  const before = rep(`${prefix}failed: disk full #`, 3);
+  const after = [...before, ...rep(`${prefix}failed: permission denied #`, 4)];
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(before, after), prom: fullProm() });
+  const patterns = ((await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).structuredContent?.items as Item[]).filter((i) => i.kind === "pattern");
+  assert.equal(patterns.length, 1);
+  assert.match(patterns[0]!.pattern, /permission denied/);
 });

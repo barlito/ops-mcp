@@ -34,6 +34,19 @@ export function sparkline(values: number[]): string {
   return values.map((v) => BARS[Math.round(((v - lo) / (hi - lo)) * (BARS.length - 1))]).join("");
 }
 
+// Deterministic order for a list that gets cut: highest last value first (no value last), then labels.
+export function sortSeries<T>(list: T[], labels: (t: T) => Record<string, string>, last: (t: T) => number | undefined): T[] {
+  const key = (t: T): string => JSON.stringify(Object.entries(labels(t)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const value = (t: T): number => {
+    const v = last(t);
+    return v === undefined || Number.isNaN(v) ? -Infinity : v;
+  };
+  return list
+    .map((t) => ({ t, k: key(t), v: value(t) }))
+    .sort((a, b) => (a.v === b.v ? (a.k < b.k ? -1 : a.k > b.k ? 1 : 0) : b.v - a.v))
+    .map((x) => x.t);
+}
+
 export const MetricItemSchema = z.object({
   metric: z.string(),
   unit: z.string(),

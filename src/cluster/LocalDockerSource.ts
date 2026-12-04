@@ -83,7 +83,7 @@ export class LocalDockerSource implements ClusterSource {
     try {
       return await this.get<RawService>(`/services/${encodeURIComponent(idOrName)}`, opts);
     } catch (err) {
-      if (err instanceof ToolError && err.code === "not_found") throw new ToolError("not_found", `Service "${idOrName}" not found. Use the full name, e.g. <stack>_<service>.`);
+      if (err instanceof ToolError && err.code === "not_found") throw new ToolError("not_found", `Service "${idOrName}" not found. Use the full name, e.g. <stack>_<service>. Containers outside Swarm (even if seen in logs) are not inspectable.`);
       throw err;
     }
   }
@@ -122,6 +122,6 @@ export class LocalDockerSource implements ClusterSource {
     return raw
       .map((t) => sanitizeTask(t, serviceNames, nodeNames))
       .filter((t) => filter.state === undefined || t.state === filter.state)
-      .sort((a, b) => timeOf(b.updated_at) - timeOf(a.updated_at) || a.id.localeCompare(b.id));
+      .sort((a, b) => timeOf(b.created_at) - timeOf(a.created_at) || Number(b.state === "running") - Number(a.state === "running") || a.id.localeCompare(b.id));
   }
 }

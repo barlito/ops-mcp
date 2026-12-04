@@ -10,7 +10,7 @@ const CursorSchema = z.object({ offset: z.number().int().min(0) });
 export const opsListTasks = defineTool({
   name: "ops_list_tasks",
   description:
-    "List the Swarm tasks (container instances) of a stack or a service, newest first, with state, desired state, error message, exit code, node and timestamps. Use it to see why replicas are missing or restarting (failed, rejected) and when it started; filter with state=failed. Give stack or service.",
+    "List the Swarm tasks (container instances) of a stack or a service, newest created first, with state, desired state, error message, exit code, node and timestamps. Use it to see why replicas are missing or restarting (failed, rejected) and when it started; filter with state=failed. Give stack or service.",
   inputSchema: z.object({
     server: scopeShape.server.unwrap().describe("Server slug (see ops_list_servers)."),
     stack: scopeShape.stack,

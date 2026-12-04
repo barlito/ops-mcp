@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanLine, fingerprint, groupPatterns, type LogEntry } from "./fingerprint";
+import { cleanLine, fingerprint, groupPatterns, shorten, type LogEntry } from "./fingerprint";
 
 test("lines differing by ids, addresses, numbers and timestamps share a pattern", () => {
   const lines = [
@@ -48,4 +48,143 @@ test("digits glued to letters are normalised too", () => {
 
 test("dotted versions collapse to one token", () => {
   assert.equal(fingerprint("deploy v1.4.3 failed on build 2.10"), "deploy v<n> failed on build <n>");
+});
+
+test("a clock time is not an IPv6: the same SFTP failure with another time, address and user is one pattern", () => {
+  const line = (t: string, ip: string, user: string) => `[Dec 4 ${t}] sftp login failed for user "${user}" from ${ip}: permission denied`;
+  const a = fingerprint(line("11:12:13.658", "10.0.0.5", "alice"));
+  assert.equal(a, fingerprint(line("23:01:59.102", "192.168.4.77", "bob")));
+  assert.equal(a, fingerprint(line("07:00:00", "2001:db8::ff00:42:8329", "carol")));
+  assert.equal(a, '[<ts>] sftp login failed for user "<str>" from <ip>: permission denied');
+  assert.equal(fingerprint("started at 11:12:13.658 sharp"), "started at <time> sharp");
+  assert.equal(fingerprint("Mon Dec  4 11:12:13 job done"), "Mon <ts> job done");
+});
+
+test("real IPv6 addresses are still normalised, a clock time next to one is not swallowed", () => {
+  assert.equal(fingerprint("from ::1 and fe80::1:2:3 and 2001:db8:0:0:0:0:0:1"), "from <ip> and <ip> and <ip>");
+  assert.equal(fingerprint("at 12:30:45 from 2001:db8::1"), "at <time> from <ip>");
+  assert.equal(fingerprint("link aa:bb:cc:dd:ee:ff up"), "link <mac> up");
+});
+
+test("durations with any unit merge into one placeholder", () => {
+  assert.equal(fingerprint("took 1.6s"), "took <dur>");
+  assert.equal(fingerprint("took 57ms"), "took <dur>");
+  assert.equal(fingerprint("took 57ms"), fingerprint("took 1.6s"));
+  assert.equal(fingerprint("retry in 5m, ttl 2h, 300µs"), "retry in <dur>, ttl <dur>, <dur>");
+  assert.equal(fingerprint("worker 12 started"), "worker <n> started");
+});
+
+test("access-log lines collapse query strings and random segments but keep distinct routes apart", () => {
+  const get = (path: string) => `10.0.0.1 - "GET ${path} HTTP/1.1" 200 512`;
+  assert.equal(fingerprint(get("/api/search?q=foo&page=2")), fingerprint(get("/api/search?q=bar&page=9&x=1")));
+  assert.equal(fingerprint(get("/files/9f8e7d6c5b4a39281706f5e4d3c2b1a0/download")), fingerprint(get("/files/0a1b2c3d4e5f60718293a4b5c6d7e8f9/download")));
+  assert.equal(fingerprint(get("/files/aZ3kQ9xLmN2pR7vT5wYb")), fingerprint(get("/files/Qw8eRt6yUi4oPa2sDf0g")));
+  assert.notEqual(fingerprint(get("/api/users")), fingerprint(get("/api/orders")));
+  assert.notEqual(fingerprint(get("/api/search?q=1")), fingerprint(get("/api/search")));
+  assert.equal(fingerprint(get("/api/very-long-readable-route-name/list")), get("/api/very-long-readable-route-name/list").replace(/10\.0\.0\.1/, "<ip>").replace("200 512", "<n> <n>").replace("1.1", "<n>"));
+});
+
+test("fingerprinting stays linear on adversarial input", () => {
+  const inputs = ["a:".repeat(2000), "/".repeat(4000), "1:".repeat(2000), "?".repeat(4000), `${"a".repeat(3000)}/`, "0123456789".repeat(400), "/ab".repeat(1300)];
+  const t = performance.now();
+  for (const input of inputs) fingerprint(input);
+  assert.ok(performance.now() - t < 1000, `took ${performance.now() - t} ms`);
+});
+
+test("shorten keeps the head and the tail so the trailing cause survives", () => {
+  const long = `${"A".repeat(300)} connection failed: ${"B".repeat(50)} permission denied by policy`;
+  const out = shorten(long, 160);
+  assert.equal(out.length, 160);
+  assert.ok(out.startsWith("AAAA") && out.includes("…") && out.endsWith("permission denied by policy"));
+  assert.equal(shorten("short", 160), "short");
+});
+
+test("groupPatterns keeps the cause at the end of a long line in the pattern and the example", () => {
+  const e = (ns: bigint, n: number): LogEntry => ({ ns, server: "s", service: "x", level: "error", line: `${"context ".repeat(60)}request ${n} failed: no space left on device` });
+  const [g] = groupPatterns([e(1n, 1), e(2n, 2)]);
+  assert.equal(groupPatterns([e(1n, 1), e(2n, 2)]).length, 1);
+  assert.ok(g!.pattern.length <= 160 && g!.pattern.endsWith("no space left on device"));
+  assert.ok(g!.example.length <= 160 && g!.example.endsWith("no space left on device"));
+});
+
+// Built at run time: no secret-shaped literal in the repository.
+const jwt = [["eyJ", "hbGciOiJIUzI1NiJ9"], ["eyJ", "zdWIiOiIxMjM0In0"], ["c2ln", "bmF0dXJl"]].map((p) => p.join("")).join(".");
+const SECRETS: Array<[string, string, string]> = [
+  ["github token", `token ghp_${"a1b2".repeat(9)} end`, "ghp_a"],
+  ["jwt", `auth ${jwt} end`, "eyJhbGci"],
+  ["dsn", "dsn postgres://app:hunter2pass@db:5432/app end", "hunter2"],
+  ["bearer", "Authorization: Bearer abcdefgh12345678abcdefgh end", "abcdefgh12"],
+  ["basic", "Authorization: Basic dXNlcjpwYXNzd29yZA== end", "dXNlcj"],
+  ["cookie", "Cookie: sid=hunter2cookie; other=1", "hunter2"],
+  ["x-api-key", "x-api-key: hunter2apikey end", "hunter2"],
+  ["double quoted words", 'password="hunter2 multi word secret" end', "hunter2"],
+  ["single quoted words", "secret='hunter2 multi word secret' end", "hunter2"],
+  ["json", '{"user":"bob","password":"hunter2 with spaces","x":1}', "hunter2"],
+  ["escaped quotes", 'password="hunter2 \\"quoted\\" more words" end', "hunter2"],
+  ["emoji", 'token="hunter2 \u{1F600} secret words" end', "hunter2"],
+];
+
+test("no secret survives the raw prefix bounds, around 4 KB and around 16 KB, in patterns, examples and cleaned lines", () => {
+  for (const [name, secret, marker] of SECRETS) {
+    for (const [from, to] of [[3500, 4500], [16384 - 600, 16384 + 600]] as const) {
+      for (let offset = from; offset <= to; offset += 3) {
+        const filler = `${"word ".repeat(Math.ceil(offset / 5)).slice(0, offset - 1)} `;
+        const line = `${filler}${secret} ${"tail ".repeat(200)}`;
+        const [g] = groupPatterns([{ ns: 1n, server: "s", service: "x", level: "error", line }], 4000);
+        for (const shown of [g!.pattern, g!.example, cleanLine(line), cleanLine(line, Infinity)]) assert.ok(!shown.includes(marker), `${name} at ${offset}`);
+      }
+    }
+  }
+});
+
+test("an unclosed quoted secret (truncated line) is masked to the end of the text", () => {
+  assert.ok(!cleanLine('start password="hunter2 multi word secret and the rest').includes("hunter2"));
+  assert.ok(!cleanLine("start secret='hunter2 multi word").includes("hunter2"));
+  assert.ok(!cleanLine('{"password":"hunter2 and more').includes("hunter2"));
+});
+
+test("escaped-quote tokens merge into one pattern", () => {
+  const line = (u: string) => `login failed for \\"${u}\\" from 10.0.0.1: denied`;
+  assert.equal(fingerprint(line("bob")), fingerprint(line("carol")));
+  assert.equal(fingerprint(line("bob")), "login failed for <qstr> from <ip>: denied");
+});
+
+test("hostile long lines stay within a bounded time", () => {
+  const hostile = [`"${"\\\"".repeat(8000)}`, `${"a:".repeat(8000)}`, `${'x="'.repeat(5000)}`, "/".repeat(16000), `${"1m".repeat(8000)}`];
+  const entries = Array.from({ length: 5000 }, (_, i) => ({ ns: BigInt(i), server: "s", service: "x", level: "error", line: hostile[i % hostile.length]! }));
+  const t = performance.now();
+  const groups = groupPatterns(entries);
+  assert.ok(performance.now() - t < 4000, `took ${performance.now() - t} ms`);
+  assert.ok(groups.skipped >= 0);
+});
+
+test("grouping uses the full fingerprint: lines differing only after the display cut stay apart", () => {
+  const e = (ns: bigint, cause: string): LogEntry => ({ ns, server: "s", service: "x", level: "error", line: `${"context ".repeat(40)}failed: ${cause}` });
+  const groups = groupPatterns([e(1n, "disk full"), e(2n, "disk full"), e(3n, "permission denied")]);
+  assert.equal(groups.length, 2);
+  assert.ok(groups.every((g) => /^[0-9a-f]{32}$/.test(g.key)));
+});
+
+test("quoted values with spaces do not shift the pairing of later quotes", () => {
+  assert.equal(fingerprint('name="John Smith","id":"7","note":"a b"'), 'name="John Smith","<str>":"<str>","<str>":"a b"');
+  assert.equal(fingerprint('a "x y","z" b'), 'a "x y","<str>" b');
+});
+
+test("only random-looking path segments become ids", () => {
+  const f = (p: string) => fingerprint(`GET ${p} HTTP/1.1`);
+  assert.match(f("/u/01ARZ3NDEKTSV4RRFFQ69G5FAV/x"), /\/<id>\/x/);
+  assert.match(f("/s/aZ3kQ9xLmN2pR7vT5wYb"), /\/<id>/);
+  for (const keep of ["/static/application-bundle-2026-06-01.min.js", "/assets/app.9f8e7d6c5b4a.js", "/docs/getting-started-with-the-api-v2", "/api/versions/ABCDEFGHIJKLMNOPQRST"]) assert.ok(!f(keep).includes("<id>"), keep);
+});
+
+test("composed durations, uppercase units, Zulu clock times and null-safe calls", () => {
+  assert.equal(fingerprint("took 1m30s and 1h2m3.5s"), "took <dur> and <dur>");
+  assert.equal(fingerprint("max 512M, took 5min"), "max <n>M, took <dur>");
+  assert.equal(fingerprint("at 11:12:13Z done"), "at <time> done");
+  assert.equal(fingerprint("call $user?->getName() failed"), "call $user?->getName() failed");
+});
+
+test("shorten does not split surrogate pairs", () => {
+  const text = "😀".repeat(200);
+  for (const max of [20, 21, 33, 100]) assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(shorten(text, max)), `max ${max}`);
 });

@@ -202,6 +202,14 @@ function truncateBytes(s: string, max: number): string {
   return Buffer.from(s, "utf8").subarray(0, max).toString("utf8").replace(/\uFFFD$/, "");
 }
 
+// Cuts at a word boundary and marks the cut; the ellipsis counts in the budget.
+function cutSummary(s: string, max: number): string {
+  if (bytes(s) <= max) return s;
+  const head = truncateBytes(s, max - bytes("…"));
+  const space = head.lastIndexOf(" ");
+  return `${(space > head.length / 2 ? head.slice(0, space) : head).replace(/[\s,;:.]+$/, "")}…`;
+}
+
 // Recursive key-sorted JSON: the same arguments always hash the same.
 function canonicalJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
@@ -234,7 +242,7 @@ export function buildResult<T>(
   formatItem: (item: T) => string = (i) => JSON.stringify(i),
 ): BuiltResult<T> {
   const items = redactDeep(reply.items);
-  const baseSummary = truncateBytes(redactAll(reply.summary), MAX_SUMMARY_BYTES);
+  const baseSummary = cutSummary(redactAll(reply.summary), MAX_SUMMARY_BYTES);
   const win = { from: (reply.window ?? window).from.toISOString(), to: (reply.window ?? window).to.toISOString() };
 
   const render = (kept: number) => {

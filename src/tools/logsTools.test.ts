@@ -80,6 +80,18 @@ test("ops_logs_context returns lines around the instant, oldest first", async ()
   assert.ok(!r.isError, textOf(r));
   assert.deepEqual(items(r).map((i) => i.line), ["line number 8", "line number 9", "line number 10", "line number 11", "line number 12", "line number 13"]);
   assert.match(textOf(await call("ops_logs_context", { server: "ovh-prod-1", service: "x", ts: "yesterday" })), /ts must be an RFC 3339/);
+  // Both sides hit their cap: the window stops at the outermost lines.
+  assert.deepEqual(env(r).window, { from: new Date(NOW - 13_000).toISOString(), to: new Date(NOW - 8_000 + 1).toISOString() });
+});
+
+test("ops_logs_context reports the span really covered and never a window in the future", async () => {
+  const { call } = await connect([opsLogsContext], { loki: new FakeLoki(lines(21)) });
+  const at = new Date(NOW - 11_000).toISOString();
+  const wide = await call("ops_logs_context", { server: "ovh-prod-1", service: "carapp_php", ts: at, before: 50, after: 50 });
+  assert.equal(env(wide).window.from, new Date(NOW - 11_000 - DAY).toISOString());
+  assert.equal(env(wide).window.to, new Date(NOW).toISOString());
+  const empty = await call("ops_logs_context", { server: "ovh-prod-1", service: "carapp_php", ts: new Date(NOW - 3 * HOUR).toISOString() });
+  assert.ok(Date.parse(env(empty).window.to) <= NOW);
 });
 
 test("ops_logs_summary: counts query, window caps, pattern grouping and size", async () => {
@@ -140,6 +152,23 @@ test("ops_logs_query_raw: log queries are capped to 24h, metric queries to 7d an
   assert.equal(env(m).truncated, true);
 });
 
+test("ops_logs_query_raw: series are cut in a deterministic order (last value, then labels) and the total is reported", async () => {
+  const loki = new FakeLoki(lines(1));
+  const mk = (n: number, last: string) => ({ labels: { n: String(n) }, points: [[0, "1"], [1, last]] as Array<[number, string]> });
+  const series = [...Array.from({ length: 22 }, (_, i) => mk(i, "1")), mk(100, "50"), mk(101, "7")];
+  const run = async (list: typeof series) => {
+    loki.queryRange = async () => ({ type: "series", series: list });
+    return call("ops_logs_query_raw", { logql: "sum by (n) (rate({server=~\".+\"}[5m]))", max_bytes: 48 * 1024 });
+  };
+  const { call } = await connect([opsLogsQueryRaw], { loki });
+  const a = await run(series);
+  const b = await run([...series].reverse());
+  assert.deepEqual(items(a).map((i) => i.labels.n), items(b).map((i) => i.labels.n));
+  assert.deepEqual(items(a).slice(0, 4).map((i) => i.labels.n), ["100", "101", "0", "1"]);
+  assert.match(env(a).summary, /^20 of 24 series/);
+  assert.equal(env(a).truncated, true);
+});
+
 test("ops_logs_query_raw rejects queries over 2000 characters", async () => {
   const { call } = await connect([opsLogsQueryRaw], { loki: new FakeLoki() });
   const r = await call("ops_logs_query_raw", { logql: `{server="a"} |= "${"x".repeat(2000)}"` });
@@ -153,7 +182,7 @@ test("logs overview section: top error patterns per server, errors degrade to a 
   const ctx = { ...deps, signal: new AbortController().signal, auth: { credentialId: "c", name: "n", kind: "token" as const, clientIp: "x" }, now: () => new Date(NOW) };
   const servers = testRegistry().servers;
   const parts = await logsSection.collect(ctx, servers, { from: new Date(NOW - HOUR), to: new Date(NOW) });
-  assert.deepEqual(parts.get("ovh-prod-1")!.patterns.map((p) => [p.service, p.count, p.pattern]), [["carapp_php", 6, "level=error db down after <n>s"]]);
+  assert.deepEqual(parts.get("ovh-prod-1")!.patterns.map((p) => [p.service, p.count, p.pattern]), [["carapp_php", 6, "level=error db down after <dur>"]]);
   assert.match(logsSection.summarize(parts), /ovh-prod-1: 1 error pattern, top carapp_php x6/);
 
   const broken = await logsSection.collect({ ...ctx, loki: new LokiClient({ url: "http://127.0.0.1:1" }) }, servers, { from: new Date(NOW - HOUR), to: new Date(NOW) });

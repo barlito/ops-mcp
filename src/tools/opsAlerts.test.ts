@@ -72,7 +72,7 @@ test("without any rule group and without Grafana, the summary says no rules are 
   const noRules = fakeProm({ hasRules: async () => false });
   const r = await (await connect([opsAlerts], { prom: noRules })).call("ops_alerts");
   assert.deepEqual(r.structuredContent?.items, []);
-  assert.match(r.structuredContent?.summary as string, /^No alert rules configured, so no alert can fire/);
+  assert.equal(r.structuredContent?.summary, "No alert rules configured (Prometheus loads no rule group, Grafana is not configured), so no alert can fire");
   const withGrafana = await (await connect([opsAlerts], { prom: noRules, grafana: { alerts: async () => [] } })).call("ops_alerts");
   assert.match(withGrafana.structuredContent?.summary as string, /^0 firing, 0 pending/);
 });

@@ -39,6 +39,6 @@ export const metricsSection: OverviewSection<Part> = {
   },
   summarize(parts) {
     const fmt = (v: number | null): string => (v === null ? "n/a" : `${v}%`);
-    return [...parts].map(([slug, p]) => `${slug}: cpu ${fmt(p.cpu_pct)}, ram ${fmt(p.ram_pct)}, disk max ${fmt(p.disk_max_pct)}${p.error ? ` (${p.error})` : ""}`).join("; ");
+    return [...parts].map(([slug, p]) => `${slug} now: cpu ${fmt(p.cpu_pct)}, ram ${fmt(p.ram_pct)}, disk max ${fmt(p.disk_max_pct)}${p.error ? ` (${p.error})` : ""}`).join("; ");
   },
 };

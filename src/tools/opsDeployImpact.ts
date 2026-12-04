@@ -5,9 +5,9 @@ import { countLines } from "../logs/count";
 import { SAMPLE_LINES } from "../logs/fetch";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
-import { eq } from "../metrics/labels";
-import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly, traefikScope } from "../metrics/serviceQueries";
+import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
 import { redactAll } from "../platform/redact/secrets";
+import { resolveTraefikNames } from "./traefikNames";
 import { ToolError, type TimeWindow, defineTool, envelopeSchema, nameParam, parseInstant, resolveServers, scopeShape } from "./contract";
 
 const MINUTE_MS = 60_000;
@@ -16,6 +16,8 @@ const MAX_WINDOW_MS = 120 * MINUTE_MS;
 const MIN_WINDOW_MS = MINUTE_MS;
 // A Swarm update this close after the GitHub deployment is the rollout of that deployment.
 const ROLLOUT_MS = 30 * MINUTE_MS;
+// A ts a few seconds after the rollout completed still means that rollout.
+const SNAP_TOLERANCE_MS = 5_000;
 // Loki allows 4 concurrent queries: leave half of them to the other tools.
 const LOKI_CONCURRENCY = 2;
 const TOP_PATTERNS = 3;
@@ -73,7 +75,7 @@ function metric(name: string, unit: string, before: Reading, after: Reading, ...
 export const opsDeployImpact = defineTool({
   name: "ops_deploy_impact",
   description:
-    "Did a deploy break something? Compares equal windows before and after a deploy of one service: error log lines (error and above) and the top 3 new error patterns (present after, absent before), Traefik 5xx rate (%) and p95 latency (ms), container starts and Swarm failed tasks. Give deploy_id (GitHub deployment id from ops_recent_deploys, needs the GitHub token) or ts (RFC 3339 instant of the deploy). When deploy_id matches a Swarm update within 30 minutes, the rollout time of that update is the instant. If the after-window ends in the future both windows are shortened to the elapsed time, and the summary says so. A metric without data is null with a note. Container starts include the rollout's own containers. Traefik series are matched on the Swarm service name, its stack prefix or the auto-generated name; a note says when only the stack-level Traefik service matched.",
+    "Did a deploy break something? Compares equal windows before and after a deploy of one service: error log lines (error and above) and the top 3 new error patterns (present after, absent before), Traefik 5xx rate (%) and p95 latency (ms), container starts and Swarm failed tasks. Give deploy_id (GitHub deployment id from ops_recent_deploys, needs the GitHub token) or ts (RFC 3339 instant of the deploy; use started_at of ops_recent_deploys, not at). When deploy_id matches a Swarm update within 30 minutes, the rollout time of that update is the instant; a ts falling inside the service's current rollout is moved to its start and the summary says so. If the after-window ends in the future both windows are shortened to the elapsed time, and the summary says so. A metric without data is null with a note (Traefik: a note says which side had no traffic). Container starts include the rollout's own containers when the rollout starts inside the after window. Traefik series are matched on the service names declared by the Swarm labels (traefik.http.services.<name>), else on the Swarm service name, its stack prefix or the auto-generated name; a note says when only the stack-level Traefik service matched.",
   inputSchema: z.object({
     server: nameParam.describe("Server slug (see ops_list_servers)."),
     service: nameParam.describe("Full Swarm service name, e.g. carapp_php."),
@@ -98,6 +100,7 @@ export const opsDeployImpact = defineTool({
     let instant: number;
     let version: string | undefined;
     let rolledBack = false;
+    let movedToStart = false;
     if (args.deploy_id !== undefined) {
       if (!ctx.github) throw new ToolError("backend_unavailable", "GitHub Deployments are not configured: pass ts instead of deploy_id.");
       const repo = resolveRepo(service, ctx.registry);
@@ -111,6 +114,18 @@ export const opsDeployImpact = defineTool({
       version = linkOf(deployment, rolledOut ? service.image.tag : undefined).tag;
     } else {
       instant = parseInstant(args.ts!, "ts").getTime();
+      // A ts inside the current rollout (e.g. its end, as `at` of ops_recent_deploys) is moved to the rollout start.
+      // Not for a rollback: its start is not the deploy being examined.
+      const status = service.update_status;
+      const startedAt = status?.started_at ? timeOf(status.started_at) : undefined;
+      if (startedAt !== undefined && !rollbackState) {
+        const inProgress = status!.state === "updating";
+        const end = status!.completed_at ? timeOf(status!.completed_at) : inProgress ? ctx.now().getTime() : status!.state.endsWith("paused") ? Math.min(timeOf(service.updated_at), startedAt + ROLLOUT_MS) : startedAt;
+        if (instant > startedAt && instant <= end + SNAP_TOLERANCE_MS) {
+          instant = startedAt;
+          movedToStart = true;
+        }
+      }
       const related = Math.abs(swarmAt - instant) <= ROLLOUT_MS;
       rolledBack = related && rollbackState;
       version = related && !rolledBack ? service.image.tag : undefined;
@@ -127,7 +142,7 @@ export const opsDeployImpact = defineTool({
     const loki = withConcurrency(withSignal(ctx.loki, ctx.signal), LOKI_CONCURRENCY);
     const scope = { server: args.server, service: args.service };
     const prom = (promql: string, w: TimeWindow): Promise<number | null> => ctx.prom.query(promql, w.to, { signal: ctx.signal }).then((s) => s[0]?.value ?? null);
-    const { matcher, stack } = traefikScope(args.server, args.service);
+    const { matcher, stack, names, sharedWith, guessed, sharingUnknown } = await resolveTraefikNames(ctx, server!, args.service, service);
     const requests = requestsSeries(matcher);
     const increase = (w: TimeWindow, selectorExtra = ""): string => `sum(increase(traefik_service_requests_total{${matcher}${selectorExtra}}[${spanSeconds(w)}s]))`;
     const errorRate = (w: TimeWindow): string => `100 * (${increase(w, ',code=~"5.."')} or (${increase(w)} * 0)) / ${increase(w)}`;
@@ -160,26 +175,38 @@ export const opsDeployImpact = defineTool({
       ),
     ]);
 
-    const shared = stackLevelOnly(stack, matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []))) ? `Traefik service ${matched.map((s) => s.labels.service).join(", ")} is shared by the whole stack` : undefined;
-    const noTraffic = "no Traefik traffic for this service name";
+    const shared = [
+      stackLevelOnly(stack, matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []))) ? `Traefik service ${matched.map((s) => s.labels.service).join(", ")} is shared by the whole stack` : "",
+      sharedWith.length ? `Traefik service names also declared by ${sharedWith.join(", ")}` : "",
+      sharingUnknown ? "other services' Traefik names could not be checked" : "",
+      guessed ? "Traefik names guessed" : "",
+    ].filter(Boolean).join("; ") || undefined;
+    // "No traffic" only when the query answered empty; a failed query already carries its own note.
+    const traffic = (r: [Reading, Reading]): string | undefined => {
+      const empty = r.map((x) => x.value === null && !x.note);
+      const none = empty[0] && empty[1] ? `no Traefik traffic for ${names.join(", ")}` : empty[0] ? "no Traefik traffic before the deploy" : empty[1] ? "no Traefik traffic after the deploy" : undefined;
+      return [none, shared].filter(Boolean).join("; ") || undefined;
+    };
+    // The rollout's own containers only fall in the after window when the instant is not past its start.
+    const rolloutInAfter = swarmAt >= instant && swarmAt < after.to.getTime();
     const taskCount = (w: TimeWindow): Reading => ({ value: tasks.note ? null : tasks.list.filter((t) => inside(t.at, w)).length });
     const latestError = tasks.list.filter((t) => inside(t.at, after) && t.error).sort((a, b) => b.at - a.at)[0]?.error;
     const sampled = "groups" in patterns && patterns.groups.some((gs) => gs.reduce((n, g) => n + g.count, 0) >= SAMPLE_LINES);
-    const patternNote = "error" in patterns ? `new error patterns unavailable: ${patterns.error}` : sampled ? `error patterns sampled from the newest ${SAMPLE_LINES} lines` : undefined;
+    const patternNote = "error" in patterns ? `new error patterns unavailable: ${patterns.error}` : sampled ? `error patterns sampled from the newest ${SAMPLE_LINES} lines` : "groups" in patterns && patterns.groups.some((g) => g.skipped > 0) ? "error patterns sampled (time budget)" : undefined;
 
     const metrics: Metric[] = [
       metric("error_logs", "lines", errors[0], errors[1], patternNote),
-      metric("traefik_5xx", "%", rate[0], rate[1], rate[0].value === null || rate[1].value === null ? noTraffic : shared),
-      metric("traefik_p95_latency", "ms", latency[0], latency[1], latency[0].value === null || latency[1].value === null ? noTraffic : shared),
-      metric("container_starts", "count", starts[0], starts[1], "after includes the rollout's own containers"),
+      metric("traefik_5xx", "%", rate[0], rate[1], traffic(rate)),
+      metric("traefik_p95_latency", "ms", latency[0], latency[1], traffic(latency)),
+      metric("container_starts", "count", starts[0], starts[1], rolloutInAfter ? "after includes the rollout's own containers" : undefined),
       metric("swarm_failed_tasks", "count", taskCount(before), taskCount(after), tasks.note ?? "Swarm keeps only a few past tasks per slot", latestError ? `latest after: ${latestError.slice(0, 120)}` : undefined),
     ];
     const newPatterns: Item[] =
       "groups" in patterns
         ? (() => {
-            const known = new Set(patterns.groups[0].map((g) => g.pattern));
+            const known = new Set(patterns.groups[0].map((g) => g.key));
             return patterns.groups[1]
-              .filter((g) => !known.has(g.pattern) && g.count >= MIN_PATTERN_COUNT)
+              .filter((g) => !known.has(g.key) && g.count >= MIN_PATTERN_COUNT)
               .sort((a, b) => b.count - a.count)
               .slice(0, TOP_PATTERNS)
               .map((g) => ({ kind: "pattern", level: g.level, pattern: g.pattern, count: g.count, example: g.example }));
@@ -201,11 +228,11 @@ export const opsDeployImpact = defineTool({
     ].filter((p): p is string => p !== undefined);
     const notes = [
       partial ? `after-window partial: ${Math.round(span / MINUTE_MS)} of ${Math.round(length / MINUTE_MS)} min` : undefined,
+      movedToStart ? `ts inside the rollout: using its start ${new Date(instant).toISOString().slice(0, 19)}Z` : undefined,
       rolledBack ? `Swarm rolled back to ${service.image.tag ?? "the previous image"}` : undefined,
     ].filter((n): n is string => n !== undefined);
-    const lead = `${args.service}${version ? ` ${version}` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}`;
     return {
-      summary: `${lead}: ${parts.length ? parts.join(", ") : "no comparable data"}`,
+      summary: `${args.service}${version ? ` ${version}` : ""}: ${parts.length ? parts.join(", ") : "no comparable data"}${notes.length ? ` (${notes.join("; ")})` : ""}`,
       items: [...metrics, ...newPatterns],
       window: { from: before.from, to: after.to },
       scope,

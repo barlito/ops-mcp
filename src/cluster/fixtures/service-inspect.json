@@ -16,6 +16,9 @@
       "traefik.http.middlewares.shop-auth.basicauth.users": "admin:$apr1$fakesalt$fakehash",
       "traefik.http.middlewares.shop-hdr.headers.customrequestheaders.X-Proxy-Secret": "fake-proxy-secret",
       "traefik.http.services.shop.loadbalancer.server.port": "8080",
+      "traefik.http.services.shop-api.loadbalancer.server.port": "fake-svc-secret",
+      "traefik.http.services.fake svc-name secret.loadbalancer.server.port": "80",
+      "traefik.http.services.shop.loadbalancer.server.scheme": "fake-svc-scheme-secret",
       "internal.note": "fake-internal-note",
       "fr.barlito.dsn": "postgres://app:fake-label-secret@db/app"
     },

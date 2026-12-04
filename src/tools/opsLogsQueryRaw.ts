@@ -5,6 +5,7 @@ import { redactAll } from "../platform/redact/secrets";
 import { cleanLine } from "../logs/fingerprint";
 import { analyzeLogql } from "../logs/logql";
 import { DAY_MS } from "../logs/patterns";
+import { sortSeries } from "../metrics/series";
 import { isoNs, toNs } from "../logs/time";
 import { clampWindow, defineTool, envelopeSchema, limitParam, resolveWindow, scopeShape } from "./contract";
 
@@ -40,7 +41,7 @@ const metricLabels = (labels: Record<string, string>): Record<string, string> =>
 
 export const opsLogsQueryRaw = defineTool({
   name: "ops_logs_query_raw",
-  description: `Run a raw LogQL query. Log queries (starting with a stream selector) return redacted lines cut to 400 characters over a window capped at 24h; metric queries (rate, count_over_time, sum by...) return at most ${MAX_SERIES} series of ${MAX_POINTS} points over a window capped at 7d. Stream labels: server, deployment_environment, host_name, service_namespace (stack), service_name (full service name), container; detected_level is structured metadata (| detected_level="error"). Log queries return only the known stream labels; metric series labels are masked when their name or value looks sensitive, and the regexp and pattern parsers are refused in metric queries. Redaction on raw queries is best-effort: line_format, label_format and ranges or offsets above 7d are refused. Prefer ops_logs_summary and ops_logs_query when they fit.`,
+  description: `Run a raw LogQL query. Log queries (starting with a stream selector) return redacted lines cut to 400 characters over a window capped at 24h; metric queries (rate, count_over_time, sum by...) return at most ${MAX_SERIES} series (highest last value first, the summary gives the total) of ${MAX_POINTS} points over a window capped at 7d. Stream labels: server, deployment_environment, host_name, service_namespace (stack), service_name (full service name), container; detected_level is structured metadata (| detected_level="error"). Log queries return only the known stream labels; metric series labels are masked when their name or value looks sensitive, and the regexp and pattern parsers are refused in metric queries. Redaction on raw queries is best-effort: line_format, label_format and ranges or offsets above 7d are refused. Prefer ops_logs_summary and ops_logs_query when they fit.`,
   inputSchema: z.object({
     logql: z.string().min(1).max(MAX_LOGQL_CHARS).describe(`LogQL query, at most ${MAX_LOGQL_CHARS} characters.`),
     since: scopeShape.since,
@@ -68,7 +69,8 @@ export const opsLogsQueryRaw = defineTool({
     const step = Math.max(1, Math.ceil((window.to.getTime() - window.from.getTime()) / 1000 / MAX_POINTS));
     const data = await loki.queryRange({ query: logql, start, end, step });
     if (data.type !== "series") return { summary: "the query returned log lines, not metrics", items: [], window };
-    const items: Item[] = data.series.slice(0, MAX_SERIES).map((s) => ({ kind: "series", labels: metricLabels(s.labels), points: s.points.slice(-MAX_POINTS) }));
-    return { summary: `${items.length} series, step ${step}s${note}`, items, truncated: data.series.length > MAX_SERIES, window };
+    const ordered = sortSeries(data.series, (s) => s.labels, (s) => Number(s.points[s.points.length - 1]?.[1]));
+    const items: Item[] = ordered.slice(0, MAX_SERIES).map((s) => ({ kind: "series", labels: metricLabels(s.labels), points: s.points.slice(-MAX_POINTS) }));
+    return { summary: `${items.length}${data.series.length > items.length ? ` of ${data.series.length}` : ""} series, step ${step}s${note}`, items, truncated: data.series.length > MAX_SERIES, window };
   },
 });

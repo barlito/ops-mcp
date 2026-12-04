@@ -84,6 +84,5 @@ export async function collectAlerts(prom: AlertSource & { hasRules(opts?: CallOp
   const malformed = raw.filter(([, a]) => !isWellFormed(a)).length;
   if (malformed > 0) notes.push(`${malformed} malformed alert(s) skipped`);
   const alerts = raw.flatMap(([source, a]) => toAlertItem(source, a) ?? []).sort((a, b) => stateRank(a.state) - stateRank(b.state) || a.name.localeCompare(b.name));
-  if (noRules) notes.push("no alert rules configured: Prometheus loads no rule group and Grafana is not configured");
   return { alerts, sources, notes, noRules };
 }

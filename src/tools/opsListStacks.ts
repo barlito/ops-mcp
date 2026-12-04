@@ -18,7 +18,7 @@ type Item = z.infer<typeof ItemSchema>;
 export const opsListStacks = defineTool({
   name: "ops_list_stacks",
   description:
-    "List the Swarm stacks of one or every server with their project, service count, health (all running or which services are degraded), images:tags and last update. Use it to see what runs where and spot a stack with missing replicas; follow with ops_get_service or ops_list_tasks on a degraded one.",
+    "List the Swarm stacks (only Swarm: containers started outside Swarm are not listed) of one or every server with their project, service count, health (all running or which services are degraded), images:tags and last update. Use it to see what runs where and spot a stack with missing replicas; follow with ops_get_service or ops_list_tasks on a degraded one.",
   inputSchema: z.object({ server: scopeShape.server }),
   outputSchema: envelopeSchema(ItemSchema),
   formatItem: (s: Item) => `${s.server} ${s.stack} project=${s.project ?? "-"} services=${s.services} ${s.state}${s.degraded.length ? ` [${s.degraded.join(", ")}]` : ""} images=${s.images.join(",")} updated=${s.last_update}`,
@@ -40,6 +40,6 @@ export const opsListStacks = defineTool({
       }),
     );
     const degradedCount = items.filter((i) => i.state === "degraded").length;
-    return { summary: `${items.length} stack${items.length === 1 ? "" : "s"}, ${degradedCount} degraded${failureNote(failed)}`, items };
+    return { summary: `${items.length} Swarm stack${items.length === 1 ? "" : "s"} (non-Swarm containers not listed), ${degradedCount} degraded${failureNote(failed)}`, items };
   },
 });

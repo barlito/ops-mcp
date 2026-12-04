@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { REDACTION_CASES } from "../../test-support/redactionCases";
 import { findSecret, redactAll, redactSecrets } from "./secrets";
+import { redactText } from "../../cluster/sanitize";
 
 const b64 = (n: number): string => "Ab3_-".repeat(Math.ceil(n / 5)).slice(0, n);
 const kind = (s: string): string | undefined => findSecret(s)?.kind;
@@ -111,6 +112,37 @@ test("redactSecrets: colon pairs, uppercase prefixes, api keys, Token scheme and
   assert.equal(redactSecrets("tokens=5 passwordless login mypassword=1"), "tokens=5 passwordless login mypassword=1");
 });
 
+test("a quoted value with spaces is masked whole, even when its closing quote is missing", () => {
+  assert.equal(redactSecrets('password="hunter2 two words" ok'), 'password=[REDACTED] ok');
+  assert.equal(redactSecrets("secret='a b c' ok"), "secret=[REDACTED] ok");
+  assert.equal(redactSecrets('password="hunter2 \\"inner\\" words" ok'), 'password=[REDACTED] ok');
+  assert.equal(redactSecrets('start password="hunter2 two words and the rest'), "start password=[REDACTED]");
+  assert.equal(redactSecrets("start key='hunter2 two words"), "start key=[REDACTED]");
+  assert.equal(redactSecrets('{"password":"hunter2 two words'), '{"password":"[REDACTED]"');
+  assert.equal(redactSecrets('{"password":"a \\"b\\" c","x":1}'), '{"password":"[REDACTED]","x":1}');
+});
+
+test("secrets behind escaped quotes are masked whole, at any escape depth", () => {
+  const cases: Array<[string, string]> = [
+    [String.raw`{"m":"{\"password\":\"a hunter2\"}"}`, "hunter2"],
+    [String.raw`{"m":"key=\"hunter2\" bad"}`, "hunter2"],
+    [String.raw`{"m":"{\\\"password\\\":\\\"a hunter2\\\"}"}`, "hunter2"],
+    [String.raw`{"m":"token=\"hunter2 two words`, "hunter2"],
+    [String.raw`{"m":"secret=\'hunter2 x\' tail"}`, "hunter2"],
+  ];
+  for (const [text, marker] of cases) {
+    for (const f of [redactSecrets, redactAll, redactText]) assert.ok(!f(text).includes(marker), `${f.name}: ${text} -> ${f(text)}`);
+  }
+  assert.equal(redactSecrets(String.raw`{"m":"key=\"hunter2\" bad"}`), String.raw`{"m":"key=[REDACTED] bad"}`);
+  assert.equal(redactSecrets(String.raw`{"m":"{\"password\":\"a hunter2\"}"}`), String.raw`{"m":"{\"password\":[REDACTED]}"}`);
+});
+
+test("escaped quotes in ordinary text are left alone", () => {
+  for (const text of [String.raw`He said \"hello\" to the \"team\"`, String.raw`path C:\\dir\\file "quoted" end`, String.raw`msg=\"all good\" level=info`, String.raw`password policy says \"change often\"`]) {
+    assert.equal(redactSecrets(text), text);
+  }
+});
+
 test("redaction stays linear on 64 KB adversarial inputs", () => {
   const n = 64 * 1024;
   const inputs = [
@@ -130,6 +162,11 @@ test("redaction stays linear on 64 KB adversarial inputs", () => {
     "DB_PASS_pass".repeat(n / 12),
     "session=".repeat(n / 8),
     "x".repeat(n),
+    "password='".repeat(n / 10),
+    "\\".repeat(n),
+    String.raw`key=\"`.repeat(n / 6),
+    String.raw`password=\\\"`.repeat(n / 12),
+    `${String.raw`password=\"`}${"\\".repeat(n)}`,
   ];
   // Best of three: the first pass pays for regex compilation and a busy CI box.
   const runs = [0, 1, 2].map(() => {

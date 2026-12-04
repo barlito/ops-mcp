@@ -26,7 +26,7 @@ export interface ClusterSource {
   listStacks(opts?: CallOptions): Promise<StackInfo[]>;
   listServices(filter?: ServiceFilter, opts?: CallOptions): Promise<ServiceSummary[]>;
   getService(idOrName: string, opts?: CallOptions): Promise<ServiceDetail>;
-  // Newest first.
+  // Newest created first, a running task before the others when created together.
   listTasks(filter: TaskFilter, opts?: TaskOptions): Promise<TaskInfo[]>;
   serviceUpdateHistory(idOrName: string, opts?: CallOptions): Promise<ServiceUpdate>;
 }

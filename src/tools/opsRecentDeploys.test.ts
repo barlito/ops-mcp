@@ -17,6 +17,7 @@ const service = (name: string, tag: string, updated: string, stack = name.split(
   running: 1,
   image: { name: `barlito/${stack}`, tag },
   labels: {},
+  traefik_services: [],
   created_at: "2026-05-01T00:00:00.000Z",
   updated_at: updated,
 });
@@ -136,7 +137,8 @@ test("Swarm fields are unchanged and GitHub is additive: without a client the ou
   assert.equal(items.length, 4);
   assert.ok(items.every((i) => i.github === undefined && i.github_only === undefined));
   assert.deepEqual(items[0], { server: "ovh-prod-1", service: "carapp_worker", stack: "carapp", at: "2026-06-01T11:46:00.000Z", state: "completed", image: "barlito/carapp:v1.4.3" });
-  assert.equal(r.structuredContent?.summary, "4 service updates in the window");
+  assert.equal(r.structuredContent?.summary, "4 service updates in the window; GitHub not configured");
+  assert.doesNotMatch((await run(github)).structuredContent?.summary as string, /not configured/);
 });
 
 test("a failing GitHub lookup only costs a note; other repos still fuse", async () => {
@@ -209,4 +211,151 @@ test("deployments of a stack without an image build (branch ref) are deploys, no
   const g = (r.structuredContent?.items as Item[])[0]!.github;
   assert.deepEqual([g.kind, g.ref, g.tag], ["deploy", "master", "v1.4.0"]);
   assert.match(textOf(r), /\[github #30 deploy v1\.4\.0 /);
+});
+
+test("each update carries started_at, the start of the rollout, next to at", async () => {
+  const withStart = () =>
+    stubSource({
+      listServices: async () => [service("x_web", "v2", "2026-06-01T11:30:00.000Z", "x")],
+      serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:30:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T11:27:00.000Z", completed_at: "2026-06-01T11:30:00.000Z" }, image: { name: "x", tag: "v2" }, previous_image: { name: "x", tag: "v1" } }),
+    });
+  const { call } = await connect([opsRecentDeploys], { cluster: withStart });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.deepEqual([item!.at, item!.started_at], ["2026-06-01T11:30:00.000Z", "2026-06-01T11:27:00.000Z"]);
+  const withoutStatus = await run(undefined);
+  assert.equal((withoutStatus.structuredContent?.items as Item[])[0]!.started_at, undefined);
+});
+
+const minute = (m: number): string => `2026-06-01T11:${String(m).padStart(2, "0")}:00.000Z`;
+const many = (n: number, unchanged: (i: number) => boolean) => {
+  const list = Array.from({ length: n }, (_, i) => service(`s${i}_web`, "v2", minute(59 - i), `s${i}`));
+  return () =>
+    stubSource({
+      listServices: async () => list,
+      serviceUpdateHistory: async (id) => {
+        const i = list.findIndex((x) => x.id === id);
+        const s = list[i]!;
+        return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, image: s.image, previous_image: unchanged(i) ? s.image : { ...s.image, tag: "v1" }, ...(unchanged(i) ? {} : { update_status: { state: "completed" } }) };
+      },
+    });
+};
+
+test("updates with the same image and no update state are hidden and counted, include_unchanged shows them", async () => {
+  const source = many(6, (i) => i % 2 === 0);
+  const { call } = await connect([opsRecentDeploys], { cluster: source });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 20 });
+  assert.deepEqual((r.structuredContent?.items as Item[]).map((i) => i.service), ["s1_web", "s3_web", "s5_web"]);
+  assert.match(r.structuredContent?.summary as string, /^6 service updates in the window \(3 unchanged hidden: same image or only touched\)/);
+  const all = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 20, include_unchanged: true });
+  assert.equal((all.structuredContent?.items as Item[]).length, 6);
+  assert.doesNotMatch(all.structuredContent?.summary as string, /hidden/);
+});
+
+test("a cancelled lookup aborts the call", async () => {
+  const source = () => stubSource({ listServices: async () => services, serviceUpdateHistory: async () => Promise.reject(new ToolError("cancelled", "The request was cancelled.")) });
+  const { call } = await connect([opsRecentDeploys], { cluster: source });
+  assert.match(textOf(await call("ops_recent_deploys", { server: "ovh-prod-1" })), /^Error \[cancelled\]/);
+});
+
+test("every update fits one page up to the limit, same-millisecond ones included, the rest is counted", async () => {
+  const same = Array.from({ length: 7 }, (_, i) => service(`s${i}_web`, "v2", minute(50), `s${i}`));
+  const source = (list: ServiceSummary[]) => () => stubSource({ listServices: async () => list, serviceUpdateHistory: async (id) => ({ service: id, created_at: "", updated_at: minute(50), update_status: { state: "completed" }, image: { name: "x", tag: "v2" } }) });
+  const all = await (await connect([opsRecentDeploys], { cluster: source(same) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  assert.deepEqual((all.structuredContent?.items as Item[]).map((i) => i.service), same.map((s) => s.name));
+  assert.equal(all.structuredContent?.next_cursor, undefined);
+  const cut = await (await connect([opsRecentDeploys], { cluster: source(same) })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 3 });
+  assert.equal((cut.structuredContent?.items as Item[]).length, 3);
+  assert.match(cut.structuredContent?.summary as string, /4 more updates over limit, narrow since\/until/);
+  assert.equal(cut.structuredContent?.truncated, true);
+});
+
+test("failing lookups are counted and stop the walk, the rest is reported", async () => {
+  const list = Array.from({ length: 150 }, (_, i) => service(`s${i}_web`, "v2", minute(10 + (i % 40)), `s${i}`));
+  const source = () => stubSource({ listServices: async () => list, serviceUpdateHistory: async () => Promise.reject(new ToolError("server_unreachable", "docker down")) });
+  const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  assert.match(r.structuredContent?.summary as string, /10 lookups failed, stopped/);
+  assert.match(r.structuredContent?.summary as string, /140 updates not looked up/);
+});
+
+test("deployments without a Swarm update are capped at 20 with the omitted count, and none is both linked and listed alone", async () => {
+  const many: Record<string, GhDeployment[]> = {
+    "barlito/carapp": [
+      ...Array.from({ length: 25 }, (_, i) => ghDeployment({ id: 100 + i, ref: `v9.0.${i}`, created_at: `2026-06-01T11:${String(50 - (i % 40)).padStart(2, "0")}:00Z`, status: "failure" })),
+      ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T11:40:00Z" }),
+      ghDeployment({ id: 12, ref: "v1.4.1", created_at: "2026-06-01T11:10:00Z" }),
+    ],
+  };
+  const gh: GitHubApi = { recentDeployments: async (repo) => many[repo] ?? [], deployment: async () => ghDeployment({ id: 1 }) };
+  const r = await (await connect([opsRecentDeploys], { cluster, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 50 });
+  const items = r.structuredContent?.items as Item[];
+  const only = items.filter((i) => i.github_only);
+  assert.equal(only.length, 20);
+  assert.match(r.structuredContent?.summary as string, /20 GitHub deployments without a matching Swarm update \(20 failed\), 5 more not listed/);
+  const linked = new Set(items.filter((i) => !i.github_only && i.github).map((i) => i.github.deployment_id));
+  assert.ok(linked.has(10));
+  assert.ok(only.every((i) => !linked.has(i.github.deployment_id)));
+  assert.ok(!only.some((i) => i.github.deployment_id === 12), "the previous image tag reached Swarm");
+});
+
+test("a rollout completed inside the window is shown at its completion even if Swarm touched the service later; one completed before it is hidden", async () => {
+  const history = (completed: string) => () =>
+    stubSource({
+      listServices: async () => [service("x_web", "v2", "2026-06-01T11:50:00.000Z", "x")],
+      serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:50:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T11:20:00.000Z", completed_at: completed }, image: { name: "x", tag: "v2" }, previous_image: { name: "x", tag: "v1" } }),
+    });
+  const inside = (await (await connect([opsRecentDeploys], { cluster: history("2026-06-01T11:25:00.000Z") })).call("ops_recent_deploys", { server: "ovh-prod-1", since: "1h" })).structuredContent?.items as Item[];
+  assert.deepEqual([inside[0]!.at, inside[0]!.started_at], ["2026-06-01T11:25:00.000Z", "2026-06-01T11:20:00.000Z"]);
+  const before = await (await connect([opsRecentDeploys], { cluster: history("2026-06-01T09:25:00.000Z") })).call("ops_recent_deploys", { server: "ovh-prod-1", since: "1h" });
+  assert.deepEqual(before.structuredContent?.items, []);
+  assert.match(before.structuredContent?.summary as string, /1 unchanged hidden/);
+  const shown = (await (await connect([opsRecentDeploys], { cluster: history("2026-06-01T09:25:00.000Z") })).call("ops_recent_deploys", { server: "ovh-prod-1", since: "1h", include_unchanged: true })).structuredContent?.items as Item[];
+  assert.equal(shown[0]!.started_at, undefined);
+});
+
+test("an unchanged update that matches a GitHub deployment stays visible", async () => {
+  const unchanged = () =>
+    stubSource({
+      listServices: async () => [service("carapp_php", "v1.4.3", "2026-06-01T11:41:00.000Z")],
+      serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: "2026-06-01T11:41:00.000Z", image: { name: "barlito/carapp", tag: "v1.4.3" }, previous_image: { name: "barlito/carapp", tag: "v1.4.3" } }),
+    });
+  const r = await (await connect([opsRecentDeploys], { cluster: unchanged, github, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const items = r.structuredContent?.items as Item[];
+  assert.equal(items[0]!.github?.deployment_id, 10);
+  assert.doesNotMatch(r.structuredContent?.summary as string, /hidden/);
+});
+
+test("a rollout completed in the window is listed even when Swarm touched the service after the window end", async () => {
+  const source = () =>
+    stubSource({
+      listServices: async () => [service("x_web", "v2", "2026-06-01T11:50:00.000Z", "x")],
+      serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:50:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T11:20:00.000Z", completed_at: "2026-06-01T11:25:00.000Z" }, image: { name: "x", tag: "v2" }, previous_image: { name: "x", tag: "v1" } }),
+    });
+  const { call } = await connect([opsRecentDeploys], { cluster: source });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1", since: "30m", until: "2026-06-01T11:40:00Z" });
+  assert.deepEqual((r.structuredContent?.items as Item[]).map((i) => i.at), ["2026-06-01T11:25:00.000Z"]);
+  assert.match(r.structuredContent?.summary as string, /^1 service update in the window/);
+  const outside = await call("ops_recent_deploys", { server: "ovh-prod-1", since: "10m", until: "2026-06-01T11:40:00Z" });
+  assert.deepEqual(outside.structuredContent?.items, []);
+  assert.match(outside.structuredContent?.summary as string, /^0 service updates/);
+});
+
+test("a service only touched in the window is matched to GitHub at its completion: a branch deployment at the touch stays alone", async () => {
+  const source = () =>
+    stubSource({
+      listServices: async () => [service("carapp_php", "v1.4.3", "2026-06-01T11:50:00.000Z")],
+      serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: "2026-06-01T11:50:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T09:20:00.000Z", completed_at: "2026-06-01T09:25:00.000Z" }, image: { name: "barlito/carapp", tag: "v1.4.3" }, previous_image: { name: "barlito/carapp", tag: "v1.4.2" } }),
+    });
+  const gh: GitHubApi = { recentDeployments: async () => [ghDeployment({ id: 50, ref: "main", created_at: "2026-06-01T11:49:00Z", status: "failure" })], deployment: async () => ghDeployment({ id: 1 }) };
+  const r = await (await connect([opsRecentDeploys], { cluster: source, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const items = r.structuredContent?.items as Item[];
+  assert.deepEqual(items.map((i) => [i.github_only ?? false, i.github?.deployment_id]), [[true, 50]]);
+  assert.match(r.structuredContent?.summary as string, /1 unchanged hidden/);
+});
+
+test("up to 150 updates are looked up, and the hint for the rest points to server= or since", async () => {
+  const list = Array.from({ length: 160 }, (_, i) => service(`s${i}_web`, "v2", minute(10 + (i % 40)), `s${i}`));
+  const source = () => stubSource({ listServices: async () => list, serviceUpdateHistory: async (id) => ({ service: id, created_at: "", updated_at: list.find((s) => s.id === id)!.updated_at, update_status: { state: "completed" }, image: { name: "x", tag: "v2" } }) });
+  const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 50 });
+  assert.match(r.structuredContent?.summary as string, /10 updates not looked up \(max 150\), use server= or since/);
 });

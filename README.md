@@ -13,7 +13,7 @@ TypeScript, Node 24, Express 5, `@modelcontextprotocol/sdk` (stateless Streamabl
 | `ops_list_stacks` | Swarm stacks with project, health, images and last update |
 | `ops_get_service` | One service, sanitized (no env, no secret values), with its last tasks |
 | `ops_list_tasks` | Tasks of a stack or service with error, exit code and timestamps, paginated |
-| `ops_recent_deploys` | Services updated in the window with update state and image before/after, fused with the matching GitHub production deployment (tag, sha, status, run URL, creator) |
+| `ops_recent_deploys` | Services updated in the window with update state and image before/after, fused with the matching GitHub production deployment (tag, sha, status, run URL, creator); `started_at` is the rollout start (the `ts` for `ops_deploy_impact`), unchanged updates are hidden unless `include_unchanged`, single page (limit 50, narrow `since`/`until` beyond) |
 | `ops_deploy_impact` | Before/after comparison of one deploy: error logs and new error patterns, Traefik 5xx and p95, container starts, Swarm failed tasks |
 | `ops_logs_summary` | Log counts per service and level, plus the top recurring error patterns (normalised, with first/last seen and an example) |
 | `ops_logs_query` | Search logs by scope, substring, RE2 regex and level; redacted, cut to 400 chars, cursor pagination, window capped at 24h |
@@ -21,7 +21,7 @@ TypeScript, Node 24, Express 5, `@modelcontextprotocol/sdk` (stateless Streamabl
 | `ops_logs_query_raw` | Raw LogQL (log queries 24h, metric queries 7d, capped series and points) |
 | `ops_service_metrics` | CPU, memory vs limit, container starts, network and Traefik req/s, 5xx, p95 of one service (min/max/avg/last + sparkline) |
 | `ops_host_metrics` | Node CPU, load, RAM, disk per mountpoint with days until full, disk I/O |
-| `ops_metrics_query` | Raw PromQL range query (max 7d, 20 series x 60 points) |
+| `ops_metrics_query` | Raw PromQL range query (max 7d, 20 series x 60 points, highest last value first, total reported) |
 | `ops_alerts` | Active alerts from Prometheus and, if configured, Grafana Alerting |
 
 Every tool shares one contract (`src/tools/contract.ts`):
@@ -64,7 +64,7 @@ Docker API access goes through `dockerproxy-ops` (docker-socket-proxy: read-only
 - `PROM_URL` (default `http://prometheus:9090`): Prometheus, reached over the external `obs_query` network.
 - `GRAFANA_URL` (optional): Grafana Alerting alerts in `ops_alerts`, read with a service account token (Viewer) from the Docker secret file `/run/secrets/grafana_token`. Local: put the token in `data/grafana-token` before `make deploy`; prod: optional `GRAFANA_TOKEN` and `GRAFANA_URL` secrets of the `production` environment (`GRAFANA_URL=http://grafana:3000`). Without a token the secret holds the placeholder `unset` and Grafana is ignored; an unreadable token file logs a warning and `ops_alerts` reports Grafana as unavailable. Without `GRAFANA_URL`, `ops_alerts` returns Prometheus alerts only and says so.
 - `GH_DEPLOYMENTS_TOKEN_FILE` (optional): GitHub Deployments in `ops_recent_deploys` and `ops_deploy_impact`, read with a fine-grained read-only token (Deployments + Metadata) from the Docker secret file `/run/secrets/gh_deployments_token`; `GITHUB_OWNER` (default `barlito`). Local: put the token in `data/gh-deployments-token` before `make deploy`; prod: `GH_DEPLOYMENTS_TOKEN` secret of the `production` environment; without it the secret holds `unset`, `ops_recent_deploys` omits the GitHub fields and `ops_deploy_impact` needs `ts` instead of `deploy_id`. An unreadable token file logs a warning. The repository of a service is the registry `stack_projects` entry of its stack, else the stack name (flagged `repo_guess`; a 404 is silent). A deployment from a branch (`ref` is not a `v*` tag) is a `kind: rollback` (swarm-rollback runs on the default branch) only when the repo also has tag deployments; stacks without an image build always deploy from a branch and are plain deploys. Their `tag` is the running image tag from Swarm and `ref` is exposed.
-- Traefik series are matched on the `service` label equal to the Swarm service name, its stack prefix or the auto-generated name (`carapp_php` matches `carapp_php@...`, `carapp@...` and `carapp-php@...`): Traefik names services after the `traefik.http.services.<name>` label, not after the Swarm service.
+- Traefik series are matched on the Traefik service names declared by the Swarm labels (`traefik.http.services.<name>.loadbalancer.server.port`: only the name is read, never a value; `youl_coin` with `youlcoin` matches `youlcoin@...`). When the service cannot be read, they fall back to the `service` label equal to the Swarm service name, its stack prefix or the auto-generated name (`carapp_php` matches `carapp_php@...`, `carapp@...` and `carapp-php@...`).
 - `make test.integration-metrics` backfills deterministic data into a throwaway Prometheus (compose project `ops-mcp-it-metrics`) and runs the tools against it.
 
 ## Local development

@@ -549,14 +549,30 @@ test("a registry-only change is reported as such", async () => {
   assert.equal(item!.image_change, "registry changed");
 });
 
-test("a worker whose tasks all run the current image is touched, image unchanged", async () => {
-  const tasks = [task("barlito/carapp:v1.5.0", minute(40)), task("barlito/carapp:v1.5.0", minute(30))];
+test("a worker whose current image already ran before the window is touched, image unchanged", async () => {
+  const tasks = [task("barlito/carapp:v1.5.0", minute(40)), task("barlito/carapp:v1.5.0", minute(30)), task("barlito/carapp:v1.5.0", "2026-05-20T10:00:00.000Z")];
   const { call } = await connect([opsRecentDeploys], { cluster: workerSource(tasks) });
   assert.equal(((await call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[]).length, 0);
   const r = await call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true });
   const [item] = r.structuredContent?.items as Item[];
   assert.equal(item!.note, "touched by the stack deploy, image unchanged");
   assert.match(textOf(r), /touched by the stack deploy, image unchanged/);
+});
+
+test("a worker whose current image first appears in the window with no older task is a deploy, previous version unknown", async () => {
+  const tasks = [task("barlito/carapp:v1.5.0", minute(40)), task("barlito/carapp:v1.5.0", minute(30))];
+  const r = await (await connect([opsRecentDeploys], { cluster: workerSource(tasks) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.deepEqual([item!.service, item!.previous_image, item!.started_at, item!.note], ["carapp_message_worker", undefined, minute(30), "redeployed; previous version not in task history"]);
+  assert.match(textOf(r), /previous version not in task history/);
+});
+
+test("a worker whose only known task starts within 5 minutes of the update is a deploy, previous version unknown", async () => {
+  const tasks = [task("barlito/carapp:v1.5.0", "2026-05-31T09:42:00.000Z")];
+  const s = service("carapp_message_worker", "v1.5.0", "2026-05-31T09:45:00.000Z", "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, image: s.image, previous_image: s.image }), listTasks: async () => tasks });
+  const [item] = (await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1", since: "48h" })).structuredContent?.items as Item[];
+  assert.deepEqual([item!.previous_image, item!.started_at, item!.note], [undefined, "2026-05-31T09:42:00.000Z", "redeployed; previous version not in task history"]);
 });
 
 test("a failing task lookup falls back to the Swarm data", async () => {

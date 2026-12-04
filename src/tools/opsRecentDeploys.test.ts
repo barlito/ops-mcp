@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ServiceSummary } from "../cluster/types";
 import { GitHubClient, type GhDeployment, type GitHubApi } from "../github/GitHubClient";
-import { apiDeployment, apiStatus, ghDeployment, GH_TOKEN, startGitHubStub } from "../test-support/github";
+import { ghDeployment, gqlNode, gqlReply, GH_TOKEN, startGitHubStub } from "../test-support/github";
 import { testRegistry } from "../test-support/fixtures";
 import { connect, stubSource, textOf } from "../test-support/mcp";
 import { ToolError } from "./contract";
@@ -102,7 +102,7 @@ test("github_only items never evict Swarm updates from the limit", async () => {
   assert.equal(r.structuredContent?.truncated, true);
 });
 
-test("repositories are queried for services that resolve to one (stack name as a last resort), and the budget and repo cap are reported", async () => {
+test("repositories are queried for services that resolve to one (stack name as a last resort), and the repo cap is reported", async () => {
   const calls: string[] = [];
   const spy: GitHubApi = { ...github, recentDeployments: async (repo) => (calls.push(repo), []) };
   const { call } = await connect([opsRecentDeploys], { cluster: () => stubSource({ listServices: async () => [service("x_web", "v1", "2026-06-01T11:30:00.000Z", "x")], serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:30:00.000Z", image: { name: "x", tag: "v1" } }) }), github: spy });
@@ -115,20 +115,6 @@ test("repositories are queried for services that resolve to one (stack name as a
   const r = await wide.call("ops_recent_deploys", { server: "ovh-prod-1" });
   assert.equal(calls.length, 20);
   assert.match(r.structuredContent?.summary as string, /; 5 repositories not queried \(limit 20\)$/);
-});
-
-test("the request budget of one call is shared by every repository and reported", async () => {
-  let taken = 0;
-  const greedy: GitHubApi = {
-    ...github,
-    recentDeployments: async (_repo, _w, opts) => {
-      while (opts?.budget?.take()) taken++;
-      throw new ToolError("backend_unavailable", "GitHub request budget of this call reached.");
-    },
-  };
-  const r = await run(greedy);
-  assert.equal(taken, 30);
-  assert.match(r.structuredContent?.summary as string, /GitHub request budget \(30\) reached, results partial$/);
 });
 
 test("Swarm fields are unchanged and GitHub is additive: without a client the output has no github field", async () => {
@@ -152,15 +138,17 @@ test("a failing GitHub lookup only costs a note; other repos still fuse", async 
 
 test("with the real client against a stub GitHub, no output or audit row holds the token", async () => {
   const stub = await startGitHubStub({
-    "/repos/barlito/carapp/deployments": { body: [apiDeployment(10, "v1.4.3", "2026-06-01T11:40:00Z")] },
-    "/repos/barlito/carapp/deployments/10/statuses": { body: [apiStatus("success", 902, "2026-06-01T11:41:00Z")] },
-    "/repos/barlito/shop/deployments": { status: 401, body: { message: `Bad credentials ${GH_TOKEN}` } },
-    "/repos/barlito/observability-stack/deployments": { body: [] },
+    "/graphql": (seen) => {
+      const repo = (JSON.parse(seen.body) as { variables: { r: string } }).variables.r;
+      if (repo === "carapp") return gqlReply([gqlNode(10, "v1.4.3", "2026-06-01T11:40:00Z")]);
+      if (repo === "shop") return { status: 401, body: { message: `Bad credentials ${GH_TOKEN}` } };
+      return gqlReply([]);
+    },
   });
   try {
     const { call, stores } = await connect([opsRecentDeploys], { cluster, github: new GitHubClient(GH_TOKEN, { baseUrl: stub.url }) });
     const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
-    assert.equal(((r.structuredContent?.items as Item[]).find((i) => i.service === "carapp_php")?.github as Item).run_url, "https://github.com/barlito/carapp/actions/runs/902");
+    assert.equal(((r.structuredContent?.items as Item[]).find((i) => i.service === "carapp_php")?.github as Item).run_url, "https://github.com/barlito/carapp/actions/runs/10");
     assert.match(r.structuredContent?.summary as string, /GitHub unavailable \(backend_auth\)/);
     const logged = JSON.stringify([r, stores.audit.query({}).rows]);
     assert.ok(!logged.includes(GH_TOKEN) && !logged.includes("Bad credentials"));
@@ -358,4 +346,30 @@ test("up to 150 updates are looked up, and the hint for the rest points to serve
   const source = () => stubSource({ listServices: async () => list, serviceUpdateHistory: async (id) => ({ service: id, created_at: "", updated_at: list.find((s) => s.id === id)!.updated_at, update_status: { state: "completed" }, image: { name: "x", tag: "v2" } }) });
   const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1", limit: 50 });
   assert.match(r.structuredContent?.summary as string, /10 updates not looked up \(max 150\), use server= or since/);
+});
+
+test("a full stack deploy links the app's own service only: shared images touched right after link to nothing", async () => {
+  const reg = { ...testRegistry(), stack_projects: { ytcg: "barlito/youl-tcg" } };
+  const mk = (name: string, image: string, tag: string, updated: string) => ({ ...service(name, tag, updated, "ytcg"), image: { name: image, tag } });
+  const list = [mk("ytcg_php", "ghcr.io/barlito/youl-tcg-php", "v1.16.2", "2026-12-03T14:24:57.000Z"), mk("ytcg_db", "postgres", "16", "2026-12-03T14:24:58.000Z"), mk("ytcg_rabbitmq", "rabbitmq", "3.13", "2026-12-03T14:24:59.000Z")];
+  const source = () =>
+    stubSource({
+      listServices: async () => list,
+      serviceUpdateHistory: async (id) => {
+        const s = list.find((x) => x.id === id)!;
+        const app = id === "ytcg_php";
+        return { service: s.name, stack: "ytcg", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: s.updated_at, completed_at: s.updated_at }, image: s.image, previous_image: app ? { ...s.image, tag: "v1.16.1" } : s.image };
+      },
+    });
+  const gh: GitHubApi = {
+    recentDeployments: async () => [
+      ghDeployment({ id: 4, ref: "v1.16.2", created_at: "2026-12-03T14:24:31Z" }),
+      ghDeployment({ id: 3, ref: "v1.16.2", created_at: "2026-12-03T14:09:45Z" }),
+      ghDeployment({ id: 2, ref: "master", created_at: "2026-12-03T14:08:16Z", rollback: true }),
+    ],
+    deployment: async () => ghDeployment({ id: 1 }),
+  };
+  const { call } = await connect([opsRecentDeploys], { cluster: source, github: gh, registry: reg, now: () => new Date("2026-12-03T15:00:00Z") });
+  const items = (await call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true })).structuredContent?.items as Item[];
+  assert.deepEqual(items.map((i) => [i.service, i.github?.deployment_id, i.github_only ?? false]).sort(), [["ytcg_db", undefined, false], ["ytcg_php", 4, false], ["ytcg_rabbitmq", undefined, false], [undefined, 2, true]].sort());
 });

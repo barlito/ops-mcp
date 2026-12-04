@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { imageLabel, timeOf } from "../cluster/swarm";
 import type { ServiceSummary } from "../cluster/types";
-import { type GhDeployment, isTagRef, RequestBudget } from "../github/GitHubClient";
-import { bareTag, DeployLinkSchema, linkOf, matchDeployment, resolveRepo, resolveRepoRef, type SwarmFacts } from "../github/fuse";
+import { type GhDeployment, isTagRef } from "../github/GitHubClient";
+import { bareTag, DeployLinkSchema, linkOf, matchDeployment, ownsImage, resolveRepo, resolveRepoRef, type SwarmFacts } from "../github/fuse";
 import { ToolError, defineTool, envelopeSchema, limitParam, resolveServers, resolveWindow, scopeShape } from "./contract";
 import type { ServerEntry } from "../registry";
 import { failureNote, fanOut } from "./fanOut";
@@ -35,7 +35,6 @@ const TOUCH_MS = 60_000;
 const MAX_GITHUB_ONLY = 20;
 const LOOKBACK_MS = 3_600_000;
 const MAX_REPOS = 20;
-const GITHUB_REQUEST_BUDGET = 30;
 const FAILED_STATUSES = new Set(["failure", "error"]);
 
 interface Repo {
@@ -50,10 +49,9 @@ interface Looked {
   service: ServiceSummary;
   // Same image as before and no update state: nothing visibly changed.
   unchanged: boolean;
-  // When GitHub deployments are matched: the completion for a service only touched since.
-  matchAt: number;
   repo?: string;
-  matchTags: string[];
+  facts: Omit<SwarmFacts, "at">;
+  start: number;
   reachedTags: string[];
 }
 
@@ -94,9 +92,15 @@ export const opsRecentDeploys = defineTool({
         ...(update.failed_image ? { failed_image: imageLabel(update.failed_image) } : {}),
       };
       const tag = (t?: string): string[] => (t ? [t] : []);
-      const matchTags = [...tag(update.image.tag), ...tag(update.failed_image?.tag)];
+      const facts = {
+        images: [update.image, ...(update.failed_image ? [update.failed_image] : [])],
+        changed: update.previous_image === undefined || JSON.stringify(update.previous_image) !== JSON.stringify(update.image),
+        hasState: status !== undefined,
+      };
+      const repo = resolveRepo(service, ctx.registry);
+      const reachedImages = [...facts.images, ...(update.previous_image ? [update.previous_image] : [])].filter((i) => repo !== undefined && ownsImage(i.name, repo, ctx.github?.owner));
       const unchanged = untouched || (!status && update.previous_image !== undefined && JSON.stringify(update.previous_image) === JSON.stringify(update.image));
-      return { item, server, service, unchanged, matchAt: untouched ? completed! : timeOf(item.at), repo: resolveRepo(service, ctx.registry), matchTags, reachedTags: [...matchTags, ...tag(update.previous_image?.tag)] };
+      return { item, server, service, unchanged, start: untouched ? completed! : timeOf(item.started_at ?? item.at), facts, repo, reachedTags: reachedImages.flatMap((i) => tag(i.tag)) };
     };
     // Looks the candidates up newest first in batches (up to MAX_LOOKUPS), stopping when a whole batch fails.
     const looked: Looked[] = [];
@@ -144,9 +148,8 @@ export const opsRecentDeploys = defineTool({
       const ordered = [...repos.keys()].sort((a, b) => Number(repos.get(a)!.guess) - Number(repos.get(b)!.guess));
       const names = ordered.slice(0, MAX_REPOS);
       const skipped = repos.size - names.length;
-      const budget = new RequestBudget(GITHUB_REQUEST_BUDGET);
       const ghWindow = { from: new Date(window.from.getTime() - LOOKBACK_MS), to: window.to };
-      const results = await Promise.allSettled(names.map((repo) => ctx.github!.recentDeployments(repo, ghWindow, { signal: ctx.signal, budget })));
+      const results = await Promise.allSettled(names.map((repo) => ctx.github!.recentDeployments(repo, ghWindow, { signal: ctx.signal })));
       const cancelled = results.find((r) => r.status === "rejected" && r.reason instanceof ToolError && r.reason.code === "cancelled");
       if (cancelled) throw (cancelled as PromiseRejectedResult).reason;
       const byRepo = new Map<string, GhDeployment[]>();
@@ -155,7 +158,7 @@ export const opsRecentDeploys = defineTool({
         if (r.status === "fulfilled") byRepo.set(names[i]!, r.value);
         else if (!(r.reason instanceof ToolError && r.reason.code === "not_found" && repos.get(names[i]!)!.guess)) errors.add(r.reason instanceof ToolError ? r.reason.code : "error");
       });
-      githubNote = `${errors.size ? `; GitHub unavailable (${[...errors].join(", ")})` : ""}${budget.exhausted ? `; GitHub request budget (${GITHUB_REQUEST_BUDGET}) reached, results partial` : ""}${skipped > 0 ? `; ${skipped} repositories not queried (limit ${MAX_REPOS})` : ""}`;
+      githubNote = `${errors.size ? `; GitHub unavailable (${[...errors].join(", ")})` : ""}${skipped > 0 ? `; ${skipped} repositories not queried (limit ${MAX_REPOS})` : ""}`;
 
       // Matching runs once over every candidate of the window (looked up or not), hidden ones included, so a deployment is
       // either linked to an update or listed alone, never both.
@@ -170,10 +173,9 @@ export const opsRecentDeploys = defineTool({
       for (const { server, service: s } of candidates) {
         const l = byKey.get(`${server.slug}/${s.name}`);
         const repo = l ? l.repo : resolveRepo(s, ctx.registry);
-        const tags = l ? l.matchTags : s.image.tag ? [s.image.tag] : [];
-        markReached(repo, l ? l.reachedTags : tags);
-        const facts: SwarmFacts = { at: l ? l.matchAt : timeOf(s.updated_at), tags };
-        const d = repo === undefined ? undefined : matchDeployment(facts, byRepo.get(repo) ?? []);
+        markReached(repo, l ? l.reachedTags : s.image.tag && repo !== undefined && ownsImage(s.image.name, repo, ctx.github.owner) ? [s.image.tag] : []);
+        const facts: SwarmFacts = l ? { at: l.start, ...l.facts } : { at: timeOf(s.updated_at), images: [s.image], changed: true, hasState: false };
+        const d = repo === undefined ? undefined : matchDeployment(facts, byRepo.get(repo) ?? [], repo, ctx.github.owner);
         if (!d) continue;
         matched.add(d.id);
         links.set(`${server.slug}/${s.name}`, linkOf(d, s.image.tag));

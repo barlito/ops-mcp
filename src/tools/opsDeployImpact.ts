@@ -180,7 +180,7 @@ export const opsDeployImpact = defineTool({
       const covered: TimeWindow = { from, to: w.to };
       // Nothing of the window is covered: an expression that is always empty.
       if (spanSeconds(covered) <= 0) return "(vector(1) == 0)";
-      return totalQuery(`traefik_service_requests_total{${matcher}${selectorExtra}}`, `traefik_service_requests_total{${matcher}}`, spanSeconds(covered), scrape);
+      return totalQuery(`traefik_service_requests_total{${matcher}${selectorExtra}}`, `traefik_service_requests_total{${matcher}}`, spanSeconds(covered), scrape, from !== w.from);
     };
     const errorRate = (w: TimeWindow): string => `100 * ${increase(w, ',code=~"5.."')} / ${increase(w)}`;
     const trafficMissing = coverageNote(trafficStart, before.from, coverStep);

@@ -384,7 +384,7 @@ test("request counts include the series born inside the window", async () => {
   await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
   const counts = seen.filter((q) => q.includes("last_over_time(traefik_service_requests_total") && q.includes("resets("));
   assert.ok(seen.some((q) => q.startsWith("100 * (((sum(((last_over_time(") && q.includes(") / (((sum(((last_over_time(")), "the guards are parenthesised: `and` binds looser than `/`");
-  assert.ok(counts.length >= 4 && counts.every((q) => q.includes("unless ignoring(__name__) last_over_time(") && q.includes("offset 1770s")), counts[0]);
+  assert.ok(counts.length >= 4 && counts.every((q) => q.includes("unless ignoring(__name__) last_over_time(") && q.includes("offset 1800s") && !q.includes("offset 1770s")), counts[0]);
 });
 
 test("whole-second cAdvisor start times: an instant inside a second counts the container on the after side only", async () => {
@@ -441,4 +441,24 @@ test("after a Swarm rollback only the nearest deployment before the rollout is i
   const { call } = await connect([opsDeployImpact], { cluster: cluster({ status: rb, tag: "v1.4.2" }), loki: logs(OLD, AFTER, Date.parse("2026-06-01T11:30:00Z")), prom: fullProm(), github });
   assert.match((await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 5 })).structuredContent?.summary as string, /no Swarm rollout linked/);
   assert.doesNotMatch((await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", deploy_id: 6 })).structuredContent?.summary as string, /no Swarm rollout linked/);
+});
+
+test("a 5xx series born twenty seconds into the after-window is counted: the two-scrape grace only applies at a cropped coverage start", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
+  await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
+  const born = seen.filter((q) => q.includes("<= 10) unless ignoring(__name__) last_over_time("));
+  assert.ok(born.length >= 4);
+  // Presence is looked up before the window start itself (offset = the whole span), so a series created 20 s in stays born.
+  assert.ok(born.every((q) => q.includes("offset 1800s)") && !q.includes("offset 1770s")), born[0]);
+  // Cropped at the coverage start: the grace applies.
+  const start = ts - 10 * 60_000;
+  const seenCropped: string[] = [];
+  const cropped = await connect([opsDeployImpact], {
+    cluster: cluster(),
+    loki: logs(OLD, AFTER),
+    prom: fakeProm({ queryRange: async (q) => (q.startsWith("count(traefik") ? [{ labels: {}, points: [[start / 1000, 1]] as Array<[number, number]> }] : []), query: async (q) => (seenCropped.push(q), []) }),
+  });
+  await cropped.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
+  assert.ok(seenCropped.some((q) => q.includes("<= 10) unless ignoring(__name__) last_over_time(") && /offset 570s\)/.test(q)), "the cropped before-window keeps the 30 s grace");
 });

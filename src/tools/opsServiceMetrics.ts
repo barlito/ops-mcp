@@ -70,8 +70,8 @@ export const opsServiceMetrics = defineTool({
       ranged("traefik_requests", "req/s", (r) => `sum(rate(${requests}[${r}]))`, noTraffic, undefined, true),
       ranged("traefik_5xx", "req/s", `sum(rate(traefik_service_requests_total{${traefik},code=~"5.."}[${range}])) or (sum(rate(${requests}[${range}])) * 0)`, noTraffic),
       ranged("traefik_p95_latency", "s", p95Query(`rate(traefik_service_request_duration_seconds_bucket{${traefik}}[${range}])`), noTraffic, { floor: { value: FIRST_BUCKET_S, label: FIRST_BUCKET_LABEL }, ceil: { value: LAST_BUCKET_S, label: LAST_BUCKET_LABEL } }),
-      total("traefik_requests_total", totalQuery(requests, requests, totalSpan, scrape)),
-      total("traefik_5xx_total", totalQuery(`traefik_service_requests_total{${traefik},code=~"5.."}`, requests, totalSpan, scrape)),
+      total("traefik_requests_total", totalQuery(requests, requests, totalSpan, scrape, totalFrom !== window.from)),
+      total("traefik_5xx_total", totalQuery(`traefik_service_requests_total{${traefik},code=~"5.."}`, requests, totalSpan, scrape, totalFrom !== window.from)),
       ctx.prom.query(`count by (service) (max_over_time(${requests}[${span}]))`, window.to, { signal: ctx.signal }),
     ]);
 

@@ -247,7 +247,7 @@ test("a series counts as born only when it was not seen for a long lookback, nor
   const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
   await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "30m" });
   const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
-  assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21630s\] offset 1770s\)/);
+  assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21600s\] offset 1800s\)/);
 });
 
 test("a p95 at the last finite bucket is flagged as a lower bound, scoped to its points", async () => {

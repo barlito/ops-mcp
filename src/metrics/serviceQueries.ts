@@ -50,12 +50,14 @@ export const p95Query = (buckets: string): string => `clamp_min(histogram_quanti
 //   window at the coverage start of the job, with no tolerance.
 const BORN_MAX_FIRST_VALUE = 10;
 const MIN_LOOKBACK_SECONDS = 6 * 3600;
-export function increaseWithBirths(x: string, spanSeconds: number, scrape = 15): string {
+export function increaseWithBirths(x: string, spanSeconds: number, scrape = 15, cropped = false): string {
   const span = `${spanSeconds}s`;
-  const grace = 2 * scrape;
+  // The grace only covers a window start that was moved to the coverage start; at a real window start a series created seconds
+  // in (a 500 right after a rollout starts) is born.
+  const grace = cropped ? 2 * scrape : 0;
   const lookback = Math.max(spanSeconds, MIN_LOOKBACK_SECONDS) + grace;
   const born =
-    spanSeconds > grace
+    spanSeconds > grace || !cropped
       ? `sum((min_over_time(${x}[${span}]) <= ${BORN_MAX_FIRST_VALUE}) unless ignoring(__name__) last_over_time(${x}[${lookback}s] offset ${spanSeconds - grace}s))`
       : "vector(0) * 0";
   const plain = `((last_over_time(${x}[${span}]) - min_over_time(${x}[${span}])) and (resets(${x}[${span}]) == 0))`;
@@ -64,4 +66,4 @@ export function increaseWithBirths(x: string, spanSeconds: number, scrape = 15):
 }
 
 // Empty when `guard` (the series the question is about) has no sample in the window.
-export const totalQuery = (x: string, guard: string, spanSeconds: number, scrape = 15): string => `(${increaseWithBirths(x, spanSeconds, scrape)} and on() count(max_over_time(${guard}[${spanSeconds}s])))`;
+export const totalQuery = (x: string, guard: string, spanSeconds: number, scrape = 15, cropped = false): string => `(${increaseWithBirths(x, spanSeconds, scrape, cropped)} and on() count(max_over_time(${guard}[${spanSeconds}s])))`;

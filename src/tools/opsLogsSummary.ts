@@ -20,6 +20,10 @@ const ItemSchema = z.object({
   example: z.string().optional(),
   // The count of a pattern comes from a sample of the lines, not from all of them.
   sampled: z.boolean().optional(),
+  // With a sample: `count` is an estimate (the pattern's share of its service's sampled lines times the service's exact line
+  // count), `in_sample` the lines actually seen, `service_lines` the exact count of the service at that level.
+  in_sample: z.number().optional(),
+  service_lines: z.number().optional(),
 });
 type Item = z.infer<typeof ItemSchema>;
 
@@ -37,7 +41,7 @@ async function countRows(loki: LokiApi, scope: ScopeParams, levels: ReturnType<t
 export const opsLogsSummary = defineTool({
   name: "ops_logs_summary",
   description:
-    "Start here for log triage: line counts per service and level at or above level_min, plus the top recurring error patterns (ids, numbers and addresses normalised) with first/last seen (within the sample) and one redacted example. Counts cover the window (capped at 7d), patterns the last 24h of it; when that holds more than 5000 lines, patterns come from a sample shared across the busiest services (the summary says: patterns sampled across services, newest N of M lines; flagged sampled on each pattern).",
+    "Start here for log triage: line counts per service and level at or above level_min, plus the top recurring error patterns (ids, numbers and addresses normalised) with first/last seen (within the sample) and one redacted example. Counts cover the window (capped at 7d), patterns the last 24h of it; when that holds more than 5000 lines, patterns come from a sample shared across the busiest services (the summary says: patterns sampled across services, newest N of M lines; flagged sampled on each pattern: count is then an estimate from the exact line count of the service, in_sample the lines seen).",
   inputSchema: z.object({
     ...scopeShape,
     level_min: z.enum(LEVELS).default("warn").describe("Lowest level counted (default warn)."),
@@ -47,7 +51,7 @@ export const opsLogsSummary = defineTool({
   formatItem: (i: Item) =>
     i.kind === "count"
       ? `${i.server} ${i.service} ${i.level} x${i.count}`
-      : `PATTERN ${i.server} ${i.service} ${i.level} x${i.count}${i.sampled ? " (sampled)" : ""} ${i.first_seen}..${i.last_seen} ${i.pattern} | e.g. ${i.example}`,
+      : `PATTERN ${i.server} ${i.service} ${i.level} x${i.count}${i.sampled ? ` (estimated from ${i.in_sample} in sample, ${i.service_lines} lines in the service)` : ""} ${i.first_seen}..${i.last_seen} ${i.pattern} | e.g. ${i.example}`,
   async handler(args, ctx) {
     const loki = withSignal(ctx.loki, ctx.signal);
     resolveServers(ctx.registry, args.server);
@@ -58,7 +62,18 @@ export const opsLogsSummary = defineTool({
     const { groups, sampled, total: sampleTotal } = await samplePatterns(loki, args, args.level_min, sampleWindow, sampleCounts ?? counts);
     const partial = sampled < sampleTotal;
 
-    const top = topPatterns(groups, args.top);
+    // Counts per service and level are exact (count_over_time); the sample only gives the shares inside them.
+    const exact = new Map((sampleCounts ?? counts).map((r) => [`${r.server}\u0000${r.service}\u0000${r.level}`, r.count]));
+    const seen = new Map<string, number>();
+    for (const g of groups) seen.set(`${g.server}\u0000${g.service}\u0000${g.level}`, (seen.get(`${g.server}\u0000${g.service}\u0000${g.level}`) ?? 0) + g.count);
+    const lineKey = (g: { server: string; service: string; level: string }): string => `${g.server}\u0000${g.service}\u0000${g.level}`;
+    const estimate = (g: { server: string; service: string; level: string; count: number }): number => {
+      const all = exact.get(lineKey(g));
+      const got = seen.get(lineKey(g)) ?? 0;
+      return partial && all !== undefined && got > 0 && all > got ? Math.max(g.count, Math.round((g.count * all) / got)) : g.count;
+    };
+    const inSample = new Map(groups.map((g) => [g.key + lineKey(g), g.count]));
+    const top = topPatterns(groups.map((g) => ({ ...g, count: estimate(g) })), args.top);
     const patterns: Item[] = top.map((g) => ({
       kind: "pattern",
       server: g.server,
@@ -69,7 +84,7 @@ export const opsLogsSummary = defineTool({
       first_seen: isoNs(g.first),
       last_seen: isoNs(g.last),
       example: g.example,
-      ...(partial ? { sampled: true } : {}),
+      ...(partial ? { sampled: true, in_sample: inSample.get(g.key + lineKey(g)) ?? g.count, service_lines: exact.get(lineKey(g)) } : {}),
     }));
     const total = counts.reduce((n, r) => n + r.count, 0);
     const services = new Set(counts.map((r) => `${r.server}/${r.service}`)).size;

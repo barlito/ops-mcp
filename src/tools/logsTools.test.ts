@@ -148,10 +148,13 @@ test("ops_logs_summary shares the 5000-line budget among the busiest services, p
   const patterns = items(r).filter((i) => i.kind === "pattern");
   assert.deepEqual(patterns.map((i) => i.service).sort(), ["others", "svc_big", "svc_mid", "svc_small"]);
   assert.ok(patterns.every((i) => i.sampled === true));
-  const used = patterns.reduce((n, i) => n + (i.count as number), 0);
+  const used = patterns.reduce((n, i) => n + (i.in_sample as number), 0);
   assert.ok(used > 4500 && used <= 5200, `${used} lines`);
   assert.match(env(r).summary, /patterns sampled across services: newest \d+ of 23600 lines/);
-  assert.ok(patterns.find((i) => i.service === "svc_big")!.count > 1000, "a share above one page is paged");
+  assert.ok(patterns.find((i) => i.service === "svc_big")!.in_sample > 1000, "a share above one page is paged");
+  // Counts are estimates from the exact per-service line counts: a service with 3000 lines is not ranked at its few sampled lines.
+  assert.deepEqual(patterns.map((i) => [i.service, i.count]).sort(), [["others", 100], ["svc_big", 20000], ["svc_mid", 3000], ["svc_small", 500]]);
+  assert.match(env(r).items[0]!.service as string, /svc_big/);
 });
 
 test("ops_logs_summary says how many service rows and patterns are not shown", async () => {

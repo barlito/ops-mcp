@@ -28,12 +28,12 @@ const TOUCHED = "touched by the stack deploy, image unchanged";
 
 // Swarm's PreviousSpec is unreliable for some services (workers): the task history tells which image ran before the
 // current one and since when the current one runs (oldest task of the run of current-image tasks).
-function fromTasks(tasks: TaskInfo[], current: string): { previous: ImageRef; since: string } | undefined {
+function fromTasks(tasks: TaskInfo[], current: string): { previous: ImageRef; since: string } | false {
   const list = tasks.filter((t) => t.image !== undefined);
   const first = list.findIndex((t) => t.image === current);
-  if (first < 0) return undefined;
+  if (first < 0) return false;
   const prev = list.findIndex((t, i) => i > first && t.image !== current);
-  if (prev < 0) return undefined;
+  if (prev < 0) return false;
   return { previous: parseImage(list[prev]!.image), since: list[prev - 1]!.created_at };
 }
 
@@ -106,19 +106,33 @@ export const opsRecentDeploys = defineTool({
     const candidates = ok
       .flatMap(({ server, value }) => value.filter((s) => timeOf(s.updated_at) >= window.from.getTime()).map((s) => ({ server, service: s })))
       .sort((a, b) => timeOf(b.service.updated_at) - timeOf(a.service.updated_at) || a.server.slug.localeCompare(b.server.slug) || a.service.name.localeCompare(b.service.name));
-    const byServer = new Map(ok.map(({ server, value }) => [server.slug, value]));
+    // One task listing per server, grouped by service (a service removed meanwhile just has no tasks).
+    const tasksByServer = new Map<string, Map<string, TaskInfo[]>>();
+    let taskFailures = 0;
+    const needed = [...new Set(candidates.slice(0, MAX_LOOKUPS).map((c) => c.server.slug))];
+    const settledTasks = await Promise.allSettled(
+      ok.filter(({ server }) => needed.includes(server.slug)).map(async ({ server, value }) => {
+        const tasks = await ctx.cluster(server).listTasks({}, { signal: ctx.signal, known: { services: value, nodes: [] } });
+        const byService = new Map<string, TaskInfo[]>();
+        for (const t of tasks) byService.set(t.service, [...(byService.get(t.service) ?? []), t]);
+        tasksByServer.set(server.slug, byService);
+      }),
+    );
+    const cancelledTasks = settledTasks.find((r) => r.status === "rejected" && r.reason instanceof ToolError && r.reason.code === "cancelled");
+    if (cancelledTasks) throw (cancelledTasks as PromiseRejectedResult).reason;
+    taskFailures = settledTasks.filter((r) => r.status === "rejected").length;
     const lookup = async ({ server, service }: (typeof candidates)[number]): Promise<Looked> => {
-      const source = ctx.cluster(server);
-      const spec = await source.serviceUpdateHistory(service.id, { signal: ctx.signal });
-      let tasks: TaskInfo[] | undefined;
-      try {
-        tasks = await source.listTasks({ service: service.name }, { signal: ctx.signal, known: { services: byServer.get(server.slug) ?? [], nodes: [] } });
-      } catch (err) {
-        if (err instanceof ToolError && err.code === "cancelled") throw err;
-      }
+      const spec = await ctx.cluster(server).serviceUpdateHistory(service.id, { signal: ctx.signal });
       const rolledBack = spec.update_status?.state.startsWith("rollback") ?? false;
-      const history = tasks && !rolledBack ? fromTasks(tasks, imageLabel(spec.image)) : undefined;
-      const update = history ? { ...spec, previous_image: history.previous } : spec;
+      const tasks = rolledBack ? undefined : tasksByServer.get(server.slug)?.get(service.name);
+      const found = tasks && fromTasks(tasks, imageLabel(spec.image));
+      // The task history only dates a deploy when the current image started inside the window (or right at the update):
+      // an image that changed long ago and a service only touched since is a touch.
+      const recent = found !== undefined && found !== false && (timeOf(found.since) >= window.from.getTime() || timeOf(spec.updated_at) - timeOf(found.since) <= TOUCH_MS * 5);
+      const history = recent ? found : undefined;
+      // Confirmed by the tasks: nothing changed inside the window.
+      const confirmedSame = tasks !== undefined && !recent;
+      const update = history ? { ...spec, previous_image: history.previous } : confirmedSame && !spec.update_status ? { ...spec, previous_image: spec.image } : spec;
       const status = update.update_status;
       const completed = status?.completed_at ? timeOf(status.completed_at) : undefined;
       // Swarm touches services without deploying them: a rollout completed inside the window is the deploy (at = completion),
@@ -130,6 +144,7 @@ export const opsRecentDeploys = defineTool({
       const after = update.image.digest;
       const newDigest = sameTag && before !== undefined && after !== undefined && before !== after;
       const oneSided = sameTag && (before === undefined) !== (after === undefined);
+      const registryChanged = !sameTag && update.previous_image !== undefined && shortImage(update.previous_image) === shortImage(update.image);
       const item: Item = {
         server: server.slug,
         service: update.service,
@@ -141,9 +156,10 @@ export const opsRecentDeploys = defineTool({
         image: shortImage(update.image),
         ...(update.previous_image ? { previous_image: shortImage(update.previous_image) } : {}),
         ...(update.failed_image ? { failed_image: shortImage(update.failed_image) } : {}),
+        ...(registryChanged ? { image_change: "registry changed" } : {}),
         ...(newDigest ? { image_change: `same tag, new image (digest ${shortDigest(before!)} → ${shortDigest(after!)})` } : oneSided ? { image_change: "same tag, digest unknown on one side" } : {}),
         ...(status && sameTag && !newDigest && !oneSided ? { same_version: true as const } : {}),
-        ...(!status && !untouched && update.previous_image !== undefined && JSON.stringify(update.previous_image) === JSON.stringify(update.image) ? { note: TOUCHED } : {}),
+        ...(!status && !untouched && confirmedSame ? { note: TOUCHED } : {}),
       };
       const facts = {
         images: [update.image, ...(update.failed_image ? [update.failed_image] : [])],
@@ -266,7 +282,7 @@ export const opsRecentDeploys = defineTool({
       notLooked ? `${notLooked} updates not looked up (max ${MAX_LOOKUPS}), use server= or since` : "",
     ].filter(Boolean);
     return {
-      summary: `${failedDeploys ? `${failedDeploys} failed deploy${failedDeploys === 1 ? "" : "s"}; ` : ""}${updateCount} service update${updateCount === 1 ? "" : "s"} in the window${hidden ? ` (${hidden} unchanged hidden: same image or only touched)` : ""}${cut.length ? `; ${cut.join("; ")}` : ""}${listedOnly ? `, ${listedOnly} GitHub deployment${listedOnly === 1 ? "" : "s"} with no current Swarm update in the window (Swarm keeps only the last update)${omittedGithub ? `, ${omittedGithub} more not listed` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed${stopped ? ", stopped" : ""}` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
+      summary: `${failedDeploys ? `${failedDeploys} failed deploy${failedDeploys === 1 ? "" : "s"}; ` : ""}${updateCount} service update${updateCount === 1 ? "" : "s"} in the window${hidden ? ` (${hidden} unchanged hidden: same image or only touched)` : ""}${cut.length ? `; ${cut.join("; ")}` : ""}${listedOnly ? `, ${listedOnly} GitHub deployment${listedOnly === 1 ? "" : "s"} with no current Swarm update in the window (Swarm keeps only the last update)${omittedGithub ? `, ${omittedGithub} more not listed` : ""}` : ""}${failureNote(failed)}${taskFailures ? `; task history unavailable for ${taskFailures} server${taskFailures === 1 ? "" : "s"}` : ""}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed${stopped ? ", stopped" : ""}` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
       items: [...failedOnly, ...swarm, ...githubOnly],
       truncated: overLimit > 0 || notLooked > 0 || omittedGithub > 0,
       window,

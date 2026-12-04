@@ -480,3 +480,18 @@ test("cutSummary on multi-byte text and on text without any space", () => {
   assert.equal(Buffer.byteLength(none.envelope.summary), 480);
   assert.ok(none.envelope.summary.endsWith("x…"));
 });
+
+test("a cut says to use next_cursor when there is one, and a 0-item envelope with a 300-char cursor still fits 1 KB", () => {
+  const name = "n".repeat(128);
+  const b = buildResult({ summary: "é".repeat(5000), items: [{ line: "x".repeat(2000) }, { line: "y" }], truncated: true, next_cursor: () => "c".repeat(300) }, win, { server: name, stack: name, service: name }, 1024);
+  assert.equal(b.envelope.items.length, 0);
+  assert.match(b.envelope.summary, /use next_cursor\)$/);
+  assert.ok(Buffer.byteLength(JSON.stringify(b.envelope)) <= 1024);
+  assert.ok(Buffer.byteLength((b.result.content[0] as { text: string }).text) <= 1024);
+});
+
+test("the cut hint mentions the window only for tools that have one", () => {
+  const items = Array.from({ length: 50 }, (_, i) => ({ line: "x".repeat(100) + i }));
+  assert.match(buildResult({ summary: "s", items }, win, {}, 2048).envelope.summary, /raise max_bytes \(up to \d+\) or narrow the window\)$/);
+  assert.match(buildResult({ summary: "s", items }, win, {}, 2048, undefined, false).envelope.summary, /raise max_bytes \(up to \d+\)\)$/);
+});

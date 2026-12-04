@@ -34,6 +34,7 @@ const mapped = { ...testRegistry(), stack_projects: { obs: "observability-stack"
 const cluster = () =>
   stubSource({
     listServices: async () => services,
+    listTasks: async () => [],
     serviceUpdateHistory: async (id) => {
       const s = services.find((x) => x.id === id)!;
       return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, update_status: { state: "completed" }, image: s.image, ...(id === "carapp_php" ? { previous_image: { name: s.image.name, tag: "v1.4.1" } } : {}) };
@@ -163,7 +164,7 @@ test("a repository guessed from the stack name is flagged, and its 404 is silent
   };
   const unlabelled = [service("shop_web", "v2.0.1", "2026-06-01T11:30:00.000Z"), service("carapp_php", "v1.4.3", "2026-06-01T11:45:00.000Z"), service("api_web", "v1.4.3", "2026-06-01T11:46:00.000Z")];
   const { call } = await connect([opsRecentDeploys], {
-    cluster: () => stubSource({ listServices: async () => unlabelled, serviceUpdateHistory: async (id) => { const s = unlabelled.find((x) => x.id === id)!; return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, image: s.image }; } }),
+    cluster: () => stubSource({ listServices: async () => unlabelled, listTasks: async () => [], serviceUpdateHistory: async (id) => { const s = unlabelled.find((x) => x.id === id)!; return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, image: s.image }; } }),
     github: guessing,
   });
   const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
@@ -512,6 +513,40 @@ test("a worker's previous_image and start come from its task history, not from P
   const [item] = r.structuredContent?.items as Item[];
   assert.deepEqual([item!.service, item!.image, item!.previous_image, item!.started_at], ["carapp_message_worker", "barlito/carapp:v1.5.0", "barlito/carapp:v1.4.9", minute(30)]);
   assert.equal(calls.length, 1);
+  assert.deepEqual((calls[0]![0] as object), {});
+});
+
+test("a service only touched today whose image changed long ago is a touch, hidden, never matched on an old start", async () => {
+  const tasks = [task("barlito/carapp:v1.5.0", "2026-05-22T10:00:00.000Z"), task("barlito/carapp:v1.4.9", "2026-05-01T10:00:00.000Z")];
+  const { call } = await connect([opsRecentDeploys], { cluster: workerSource(tasks) });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
+  assert.equal((r.structuredContent?.items as Item[]).length, 0);
+  assert.match(r.structuredContent?.summary as string, /1 unchanged hidden/);
+  const [item] = (await call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true })).structuredContent?.items as Item[];
+  assert.deepEqual([item!.previous_image, item!.started_at, item!.note], ["barlito/carapp:v1.5.0", undefined, "touched by the stack deploy, image unchanged"]);
+});
+
+test("a rollback never uses the task history", async () => {
+  const s = service("carapp_php", "v1.4.3", minute(45), "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "rollback_completed" }, image: s.image, previous_image: { name: s.image.name, tag: "v1.4.1" }, failed_image: { name: s.image.name, tag: "v1.4.4" } }), listTasks: async () => [{ ...task("barlito/carapp:v1.4.3", minute(40)), service: "carapp_php" }, { ...task("barlito/carapp:v1.4.4", minute(30)), service: "carapp_php" }] });
+  const [item] = (await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[];
+  assert.deepEqual([item!.previous_image, item!.started_at], ["barlito/carapp:v1.4.1", undefined]);
+});
+
+test("without task history there is no touched note, and the failure is counted", async () => {
+  const s = service("carapp_message_worker", "v1.5.0", minute(45), "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, image: s.image, previous_image: s.image }), listTasks: async () => Promise.reject(new ToolError("server_unreachable", "x")) });
+  const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.equal(item!.note, undefined);
+  assert.match(r.structuredContent?.summary as string, /task history unavailable for 1 server/);
+});
+
+test("a registry-only change is reported as such", async () => {
+  const s = service("carapp_php", "v1.4.3", minute(45), "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed" }, image: { name: "ghcr.io/barlito/carapp", tag: "v1.4.3" }, previous_image: { name: "registry.example.com/barlito/carapp", tag: "v1.4.3" } }), listTasks: async () => [] });
+  const [item] = (await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" })).structuredContent?.items as Item[];
+  assert.equal(item!.image_change, "registry changed");
 });
 
 test("a worker whose tasks all run the current image is touched, image unchanged", async () => {

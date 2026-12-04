@@ -228,6 +228,15 @@ function redactDeep<T>(value: T): T {
   return value;
 }
 
+// Size of the cursor a cut result would carry (a cursor builder may refuse 0 kept items).
+function sampleCursor(next: ToolReply<unknown>["next_cursor"]): string {
+  try {
+    return (typeof next === "function" ? next(0) : next) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export function resolveMaxBytes(requested?: number): number {
   return Math.min(MAX_MAX_BYTES, Math.max(1024, requested ?? DEFAULT_MAX_BYTES));
 }
@@ -240,10 +249,12 @@ export function buildResult<T>(
   scope: Scope,
   maxBytes: number,
   formatItem: (item: T) => string = (i) => JSON.stringify(i),
+  hasWindow = true,
 ): BuiltResult<T> {
   const items = redactDeep(reply.items);
   // A quarter of a tiny cap at most, so a 0-item envelope still fits the 1 KB minimum.
-  const baseSummary = cutSummary(redactAll(reply.summary), Math.min(MAX_SUMMARY_BYTES, Math.floor(maxBytes / 4) - 16));
+  const cursorBytes = bytes(sampleCursor(reply.next_cursor));
+  const baseSummary = cutSummary(redactAll(reply.summary), Math.max(0, Math.min(MAX_SUMMARY_BYTES, Math.floor((maxBytes - cursorBytes) / (cursorBytes ? 8 : 4)) - 16)));
   const win = { from: (reply.window ?? window).from.toISOString(), to: (reply.window ?? window).to.toISOString() };
 
   const render = (kept: number) => {
@@ -254,8 +265,8 @@ export function buildResult<T>(
       if (typeof reply.next_cursor === "function") cursor = reply.next_cursor(kept);
       else if (!cut) cursor = reply.next_cursor;
     }
-    const hint = maxBytes < MAX_MAX_BYTES ? `raise max_bytes (up to ${MAX_MAX_BYTES}) or narrow the window` : "narrow the window";
-    const summary = cut ? `${baseSummary} (showing ${kept} of ${items.length}, capped at ${maxBytes} bytes; ${hint})` : baseSummary;
+    const hint = cursor ? "use next_cursor" : [maxBytes < MAX_MAX_BYTES ? `raise max_bytes (up to ${MAX_MAX_BYTES})` : "", hasWindow ? "narrow the window" : ""].filter(Boolean).join(" or ");
+    const summary = cut ? `${baseSummary} (showing ${kept} of ${items.length}, capped at ${maxBytes} bytes${hint ? `; ${hint}` : ""})` : baseSummary;
     const envelope: Envelope<T> = { summary, items: items.slice(0, kept), truncated, ...(cursor ? { next_cursor: cursor } : {}), window: win, scope: reply.scope ?? scope };
     const text = [summary, ...envelope.items.map(formatItem), ...(truncated ? [`[truncated${cursor ? `, next_cursor: ${cursor}` : ""}]`] : [])].join("\n");
     const size = bytes(JSON.stringify(envelope));
@@ -397,7 +408,7 @@ export function defineTool<Shape extends z.ZodRawShape, Item>(spec: ToolSpec<Sha
             const now = ctx.now();
             const reply = await spec.handler(args as z.infer<z.ZodObject<Shape>>, ctx);
             const window = reply.window ?? windowOf(args, now);
-            const built = buildResult(reply, window, scope, resolveMaxBytes(typeof max_bytes === "number" ? max_bytes : undefined), spec.formatItem);
+            const built = buildResult(reply, window, scope, resolveMaxBytes(typeof max_bytes === "number" ? max_bytes : undefined), spec.formatItem, "since" in spec.inputSchema.shape);
             record("ok", { window, resultBytes: built.bytes, truncated: built.envelope.truncated });
             return built.result;
           } catch (err) {

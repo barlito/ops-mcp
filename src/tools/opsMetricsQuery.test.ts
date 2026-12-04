@@ -15,7 +15,7 @@ test("caps the result at 20 series and 60 points", async () => {
   assert.equal(items.length, 20);
   assert.ok(items.every((i) => i.samples.length === 60 && i.sparkline.length === 30));
   assert.equal(r.structuredContent?.truncated, true);
-  assert.match(r.structuredContent?.summary as string, /^20 series.*more than 20 series, showing the first 20/);
+  assert.match(r.structuredContent?.summary as string, /^20 series.*25 series in all, showing the 20 with the highest last value/);
 });
 
 test("the step is raised to keep 60 points and the request is passed through unchanged", async () => {
@@ -59,4 +59,18 @@ test("the request's abort signal reaches Prometheus and cancels the query", asyn
   const pending = aborted.client.callTool({ name: "ops_metrics_query", arguments: { promql: "up" } }, undefined, { signal: ac.signal });
   setTimeout(() => ac.abort(), 20);
   await assert.rejects(pending);
+});
+
+test("series are ordered by last value then labels, whatever order Prometheus answers in, and the total is reported", async () => {
+  const mk = (id: string, last: number): PromSeries => ({ labels: { id }, points: [[0, 1], [1, last]] });
+  const list = [...Array.from({ length: 24 }, (_, i) => mk(`s${String(i).padStart(2, "0")}`, 1)), mk("hot", 9), mk("warm", 5)];
+  const run = async (order: PromSeries[]) => {
+    const { call } = await connect([opsMetricsQuery], { prom: fakeProm({ queryRange: async () => order }) });
+    return call("ops_metrics_query", { promql: "up", max_bytes: 48 * 1024 });
+  };
+  const ids = (r: Awaited<ReturnType<typeof run>>) => (r.structuredContent?.items as Array<{ labels: { id: string } }>).map((i) => i.labels.id);
+  const a = await run(list);
+  assert.deepEqual(ids(a), ids(await run([...list].reverse())));
+  assert.deepEqual(ids(a).slice(0, 4), ["hot", "warm", "s00", "s01"]);
+  assert.match(a.structuredContent?.summary as string, /26 series in all/);
 });

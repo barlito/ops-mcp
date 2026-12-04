@@ -140,6 +140,23 @@ test("ops_logs_query_raw: log queries are capped to 24h, metric queries to 7d an
   assert.equal(env(m).truncated, true);
 });
 
+test("ops_logs_query_raw: series are cut in a deterministic order (last value, then labels) and the total is reported", async () => {
+  const loki = new FakeLoki(lines(1));
+  const mk = (n: number, last: string) => ({ labels: { n: String(n) }, points: [[0, "1"], [1, last]] as Array<[number, string]> });
+  const series = [...Array.from({ length: 22 }, (_, i) => mk(i, "1")), mk(100, "50"), mk(101, "7")];
+  const run = async (list: typeof series) => {
+    loki.queryRange = async () => ({ type: "series", series: list });
+    return call("ops_logs_query_raw", { logql: "sum by (n) (rate({server=~\".+\"}[5m]))", max_bytes: 48 * 1024 });
+  };
+  const { call } = await connect([opsLogsQueryRaw], { loki });
+  const a = await run(series);
+  const b = await run([...series].reverse());
+  assert.deepEqual(items(a).map((i) => i.labels.n), items(b).map((i) => i.labels.n));
+  assert.deepEqual(items(a).slice(0, 4).map((i) => i.labels.n), ["100", "101", "0", "1"]);
+  assert.match(env(a).summary, /^20 of 24 series/);
+  assert.equal(env(a).truncated, true);
+});
+
 test("ops_logs_query_raw rejects queries over 2000 characters", async () => {
   const { call } = await connect([opsLogsQueryRaw], { loki: new FakeLoki() });
   const r = await call("ops_logs_query_raw", { logql: `{server="a"} |= "${"x".repeat(2000)}"` });

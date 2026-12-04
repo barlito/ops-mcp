@@ -1,8 +1,10 @@
 import { z } from "zod";
-import { MAX_POINTS, MAX_WINDOW_MS, minStepSeconds, SPARKLINE_POINTS, downsample, sparkline, stats } from "../metrics/series";
+import { MAX_POINTS, MAX_WINDOW_MS, minStepSeconds, SPARKLINE_POINTS, downsample, sortSeries, sparkline, stats } from "../metrics/series";
 import { clampWindow, defineTool, envelopeSchema, resolveWindow, scopeShape } from "./contract";
 
 export const MAX_SERIES = 20;
+// Fetched so the series can be ordered and counted before the cut.
+const FETCH_SERIES = 500;
 const STEP_RE = /^(\d{1,5})([smh])$/;
 const STEP_UNIT = { s: 1, m: 60, h: 3600 } as const;
 
@@ -34,7 +36,7 @@ const formatItem = (i: Item): string =>
 
 export const opsMetricsQuery = defineTool({
   name: "ops_metrics_query",
-  description: `Raw PromQL range query over a window of at most 7 days, for what the other metric tools do not cover. At most ${MAX_SERIES} series of ${MAX_POINTS} points each; the step is raised when needed. Any authenticated client may run any query (read-only).`,
+  description: `Raw PromQL range query over a window of at most 7 days, for what the other metric tools do not cover. At most ${MAX_SERIES} series of ${MAX_POINTS} points each, highest last value first (the summary gives the total number of series); the step is raised when needed. Any authenticated client may run any query (read-only).`,
   inputSchema,
   outputSchema: envelopeSchema(ItemSchema),
   formatItem,
@@ -43,18 +45,20 @@ export const opsMetricsQuery = defineTool({
     const m = args.step ? STEP_RE.exec(args.step) : null;
     const requested = m ? Number(m[1]) * STEP_UNIT[m[2] as keyof typeof STEP_UNIT] : 0;
     const step = Math.max(minStepSeconds(window), requested);
-    const series = await ctx.prom.queryRange(args.promql, window, step, { signal: ctx.signal, limit: MAX_SERIES + 1 });
-    const items = series.slice(0, MAX_SERIES).map((s): Item => {
+    const series = await ctx.prom.queryRange(args.promql, window, step, { signal: ctx.signal, limit: FETCH_SERIES + 1 });
+    const ordered = sortSeries(series, (s) => s.labels, (s) => s.points[s.points.length - 1]?.[1]);
+    const total = `${Math.min(series.length, FETCH_SERIES)}${series.length > FETCH_SERIES ? "+" : ""}`;
+    const items = ordered.slice(0, MAX_SERIES).map((s): Item => {
       const values = s.points.map(([, v]) => v);
       return { labels: s.labels, ...stats(values), sparkline: sparkline(downsample(values, SPARKLINE_POINTS)), samples: s.points.slice(0, MAX_POINTS) };
     });
     const notes = [
       requested > 0 && step > requested ? `step raised from ${args.step} to ${step}s` : "",
-      series.length > MAX_SERIES ? `more than ${MAX_SERIES} series, showing the first ${MAX_SERIES}: narrow the query` : "",
+      series.length > MAX_SERIES ? `${total} series in all, showing the ${MAX_SERIES} with the highest last value: narrow the query` : "",
       window.clamped ? "window clamped to 7d" : "",
     ].filter(Boolean);
     return {
-      summary: `${series.length > MAX_SERIES ? MAX_SERIES : series.length} series, step ${step}s${notes.length ? `; ${notes.join("; ")}` : ""}`,
+      summary: `${items.length} series, step ${step}s${notes.length ? `; ${notes.join("; ")}` : ""}`,
       items,
       truncated: series.length > MAX_SERIES,
       window: { from: window.from, to: window.to },

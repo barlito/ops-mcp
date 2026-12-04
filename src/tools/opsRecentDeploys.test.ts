@@ -225,3 +225,45 @@ test("each update carries started_at, the start of the rollout, next to at", asy
   const withoutStatus = await run(undefined);
   assert.equal((withoutStatus.structuredContent?.items as Item[])[0]!.started_at, undefined);
 });
+
+const minute = (m: number): string => `2026-06-01T11:${String(m).padStart(2, "0")}:00.000Z`;
+const many = (n: number, unchanged: (i: number) => boolean) => {
+  const list = Array.from({ length: n }, (_, i) => service(`s${i}_web`, "v2", minute(59 - i), `s${i}`));
+  return () =>
+    stubSource({
+      listServices: async () => list,
+      serviceUpdateHistory: async (id) => {
+        const i = list.findIndex((x) => x.id === id);
+        const s = list[i]!;
+        return { service: s.name, stack: s.stack, created_at: s.created_at, updated_at: s.updated_at, image: s.image, previous_image: unchanged(i) ? s.image : { ...s.image, tag: "v1" }, ...(unchanged(i) ? {} : { update_status: { state: "completed" } }) };
+      },
+    });
+};
+
+test("updates with the same image and no update state are hidden and counted, include_unchanged shows them", async () => {
+  const source = many(6, (i) => i % 2 === 0);
+  const { call } = await connect([opsRecentDeploys], { cluster: source });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 20 });
+  assert.deepEqual((r.structuredContent?.items as Item[]).map((i) => i.service), ["s1_web", "s3_web", "s5_web"]);
+  assert.match(r.structuredContent?.summary as string, /^6 service updates in the window \(3 unchanged hidden: same image, no update state\)/);
+  const all = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 20, include_unchanged: true });
+  assert.equal((all.structuredContent?.items as Item[]).length, 6);
+  assert.doesNotMatch(all.structuredContent?.summary as string, /hidden/);
+});
+
+test("lookups continue past hidden updates until the limit is filled, and next_cursor walks the rest without gaps or repeats", async () => {
+  const source = many(12, (i) => i < 5 || i === 8);
+  const { call } = await connect([opsRecentDeploys], { cluster: source });
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    const r = await call("ops_recent_deploys", { server: "ovh-prod-1", limit: 2, ...(cursor ? { cursor } : {}) });
+    assert.ok(!r.isError, textOf(r));
+    seen.push(...(r.structuredContent?.items as Item[]).map((i) => i.service));
+    cursor = r.structuredContent?.next_cursor as string | undefined;
+    assert.equal(r.structuredContent?.truncated, cursor !== undefined);
+  } while (cursor && ++pages < 10);
+  assert.deepEqual(seen, ["s5_web", "s6_web", "s7_web", "s9_web", "s10_web", "s11_web"]);
+  assert.ok(!(await call("ops_recent_deploys", { server: "ovh-prod-1", cursor: "garbage!" })).structuredContent);
+});

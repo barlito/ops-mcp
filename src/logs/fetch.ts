@@ -34,17 +34,30 @@ export async function fetchEntries(
   return sortEntries(entries, p.direction).slice(0, p.limit);
 }
 
-// Newest first, paging backwards in time until `max` lines or the window is exhausted.
-export async function sampleEntries(loki: LokiApi, query: string, start: bigint, end: bigint, max = SAMPLE_LINES, budgetMs = SAMPLE_BUDGET_MS): Promise<LogEntry[]> {
+export type Sample = LogEntry[] & { truncated: boolean };
+
+// Newest first, paging backwards in time until `max` lines or the window is exhausted. `truncated`: more lines existed
+// than were returned (the cap, or the time budget, stopped the paging).
+export async function sampleEntries(loki: LokiApi, query: string, start: bigint, end: bigint, max = SAMPLE_LINES, budgetMs = SAMPLE_BUDGET_MS): Promise<Sample> {
   const deadline = Date.now() + budgetMs;
   const out: LogEntry[] = [];
   let cursorEnd = end;
-  while (out.length < max) {
-    const want = Math.min(PAGE_LINES, max - out.length);
+  let truncated = false;
+  // One line more than asked tells whether the cap cut anything.
+  while (out.length <= max) {
+    const want = Math.min(PAGE_LINES, max + 1 - out.length);
     const page = await fetchEntries(loki, { query, start, end: cursorEnd, limit: want, direction: "backward" });
     out.push(...page);
-    if (page.length < want || Date.now() >= deadline) break;
+    if (page.length < want) break;
+    if (Date.now() >= deadline) {
+      truncated = true;
+      break;
+    }
     cursorEnd = page[page.length - 1]!.ns;
   }
-  return out;
+  if (out.length > max) {
+    out.length = max;
+    truncated = true;
+  }
+  return Object.assign(out, { truncated });
 }

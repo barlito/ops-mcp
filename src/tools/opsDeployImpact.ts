@@ -3,9 +3,10 @@ import { timeOf } from "../cluster/swarm";
 import { linkOf, resolveRepo } from "../github/fuse";
 import { countLines } from "../logs/count";
 import { SAMPLE_LINES } from "../logs/fetch";
+import { distinctDisplay } from "../logs/fingerprint";
 import { levelPatterns } from "../logs/patterns";
 import { withConcurrency, withSignal } from "../logs/LokiClient";
-import { containerStartsQuery, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
+import { containerStartsQuery, FIRST_BUCKET_NOTE, FIRST_BUCKET_S, p95Query, requestsSeries, spanSeconds, stackLevelOnly } from "../metrics/serviceQueries";
 import { redactAll } from "../platform/redact/secrets";
 import { resolveTraefikNames } from "./traefikNames";
 import { ToolError, type TimeWindow, defineTool, envelopeSchema, nameParam, parseInstant, resolveServers, scopeShape } from "./contract";
@@ -146,7 +147,7 @@ export const opsDeployImpact = defineTool({
     const requests = requestsSeries(matcher);
     const increase = (w: TimeWindow, selectorExtra = ""): string => `sum(increase(traefik_service_requests_total{${matcher}${selectorExtra}}[${spanSeconds(w)}s]))`;
     const errorRate = (w: TimeWindow): string => `100 * (${increase(w, ',code=~"5.."')} or (${increase(w)} * 0)) / ${increase(w)}`;
-    const p95 = (w: TimeWindow): string => `1000 * histogram_quantile(0.95, sum by (le) (increase(traefik_service_request_duration_seconds_bucket{${matcher}}[${spanSeconds(w)}s])))`;
+    const p95 = (w: TimeWindow): string => `1000 * ${p95Query(`increase(traefik_service_request_duration_seconds_bucket{${matcher}}[${spanSeconds(w)}s])`)}`;
     const both = <T>(fn: (w: TimeWindow) => Promise<T>): Promise<[T, T]> => Promise.all([fn(before), fn(after)]);
     const failedTasks = async (): Promise<Array<{ at: number; error?: string }>> =>
       (await ctx.cluster(server!).listTasks({ service: args.service }, { signal: ctx.signal })).filter((t) => FAILED_STATES.has(t.state)).map((t) => ({ at: timeOf(t.updated_at), error: t.error }));
@@ -156,7 +157,7 @@ export const opsDeployImpact = defineTool({
     };
     const inside = (at: number, w: TimeWindow): boolean => at >= w.from.getTime() && at < w.to.getTime();
 
-    const [errors, patterns, rate, latency, starts, matched, tasks] = await Promise.all([
+    const [errors, patterns, rate, latency, volume, starts, matched, tasks] = await Promise.all([
       both((w) => read(() => countLines(loki, scope, "error", w))),
       Promise.all([levelPatterns(loki, scope, "error", before), levelPatterns(loki, scope, "error", after)]).then(
         (groups) => ({ groups }),
@@ -164,6 +165,7 @@ export const opsDeployImpact = defineTool({
       ),
       both((w) => read(() => prom(errorRate(w), w))),
       both((w) => read(() => prom(p95(w), w))),
+      both((w) => read(() => prom(increase(w), w))),
       both((w) => read(() => prom(containerStartsQuery(args.server, args.service, w), w))),
       ctx.prom.query(`count by (service) (max_over_time(${requests}[${spanSeconds(after)}s]))`, after.to, { signal: ctx.signal }).catch((err: unknown) => {
         unavailable(err, "Traefik lookup");
@@ -191,13 +193,14 @@ export const opsDeployImpact = defineTool({
     const rolloutInAfter = swarmAt >= instant && swarmAt < after.to.getTime();
     const taskCount = (w: TimeWindow): Reading => ({ value: tasks.note ? null : tasks.list.filter((t) => inside(t.at, w)).length });
     const latestError = tasks.list.filter((t) => inside(t.at, after) && t.error).sort((a, b) => b.at - a.at)[0]?.error;
-    const sampled = "groups" in patterns && patterns.groups.some((gs) => gs.reduce((n, g) => n + g.count, 0) >= SAMPLE_LINES);
+    const sampled = "groups" in patterns && patterns.groups.some((gs) => gs.capped);
     const patternNote = "error" in patterns ? `new error patterns unavailable: ${patterns.error}` : sampled ? `error patterns sampled from the newest ${SAMPLE_LINES} lines` : "groups" in patterns && patterns.groups.some((g) => g.skipped > 0) ? "error patterns sampled (time budget)" : undefined;
 
     const metrics: Metric[] = [
       metric("error_logs", "lines", errors[0], errors[1], patternNote),
       metric("traefik_5xx", "%", rate[0], rate[1], traffic(rate)),
-      metric("traefik_p95_latency", "ms", latency[0], latency[1], traffic(latency)),
+      metric("traefik_p95_latency", "ms", latency[0], latency[1], traffic(latency), latency.some((r) => r.value !== null && r.value <= FIRST_BUCKET_S * 1000) ? FIRST_BUCKET_NOTE : undefined),
+      metric("traefik_requests", "requests", volume[0], volume[1], traffic(volume)),
       metric("container_starts", "count", starts[0], starts[1], rolloutInAfter ? "after includes the rollout's own containers" : undefined),
       metric("swarm_failed_tasks", "count", taskCount(before), taskCount(after), tasks.note ?? "Swarm keeps only a few past tasks per slot", latestError ? `latest after: ${latestError.slice(0, 120)}` : undefined),
     ];
@@ -205,8 +208,8 @@ export const opsDeployImpact = defineTool({
       "groups" in patterns
         ? (() => {
             const known = new Set(patterns.groups[0].map((g) => g.key));
-            return patterns.groups[1]
-              .filter((g) => !known.has(g.key) && g.count >= MIN_PATTERN_COUNT)
+            return distinctDisplay(patterns.groups[1].filter((g) => !known.has(g.key)))
+              .filter((g) => g.count >= MIN_PATTERN_COUNT)
               .sort((a, b) => b.count - a.count)
               .slice(0, TOP_PATTERNS)
               .map((g) => ({ kind: "pattern", level: g.level, pattern: g.pattern, count: g.count, example: g.example }));
@@ -218,11 +221,16 @@ export const opsDeployImpact = defineTool({
       const m = by.get(name)!;
       return m.before === null || m.after === null ? undefined : `${label} ${m.before}${each}→${m.after}${each}${tail}`;
     };
+    const volume_ = by.get("traefik_requests")!;
+    const reqs = volume_.before === null || volume_.after === null ? "" : `${volume_.before}→${volume_.after} req`;
+    const lat = by.get("traefik_p95_latency")!;
+    const bound = (v: number): string => (v <= FIRST_BUCKET_S * 1000 ? "<100" : String(v));
+    const p95Part = lat.before === null || lat.after === null ? undefined : `p95 ${bound(lat.before)}→${bound(lat.after)} ms`;
     const failedTaskChange = by.get("swarm_failed_tasks")!;
     const parts = [
       fmt("error_logs", "errors"),
-      fmt("traefik_5xx", "5xx", "%"),
-      fmt("traefik_p95_latency", "p95", "", " ms"),
+      fmt("traefik_5xx", "5xx", "%", reqs ? ` of ${reqs}` : ""),
+      p95Part,
       newPatterns.length ? `${newPatterns.length} new error pattern${newPatterns.length === 1 ? "" : "s"}` : undefined,
       failedTaskChange.after ? `${failedTaskChange.after} failed task${failedTaskChange.after === 1 ? "" : "s"} after` : undefined,
     ].filter((p): p is string => p !== undefined);

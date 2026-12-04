@@ -116,7 +116,7 @@ test("ops_logs_summary: counts query, window caps, pattern grouping and size", a
   assert.equal(pattern.count, 30);
   assert.equal(pattern.pattern, "level=error order <n> failed for user <uuid> from <ip>");
   assert.deepEqual(out.filter((i) => i.kind === "count").map((i) => [i.level, i.count]), [["error", 30], ["warn", 4]]);
-  assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h\)/);
+  assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h, patterns from the newest 30 of 34 lines, counts are sampled\)/);
   assert.ok(Buffer.byteLength(JSON.stringify(r.structuredContent)) < 4096);
 });
 
@@ -126,6 +126,42 @@ test("ops_logs_summary pages the sample past Loki's 1000-line page", async () =>
   const r = await call("ops_logs_summary", { since: "24h" });
   assert.equal(items(r).find((i) => i.kind === "pattern")!.count, 2300);
   assert.equal(loki.ranges.length, 3);
+});
+
+test("ops_logs_summary shares the 5000-line budget among the busiest services, pages each share, queries the others once and says it is sampled", async () => {
+  const counts: Array<[string | undefined, string]> = [["svc_big", "20000"], ["svc_mid", "3000"], ["svc_small", "500"], [undefined, "100"]];
+  const requests: string[] = [];
+  const loki = new FakeLoki();
+  loki.instant = { type: "series", series: counts.map(([service_name, n]) => ({ labels: { server: "ovh-prod-1", ...(service_name ? { service_name } : {}), detected_level: "error" }, points: [[1, n]] as Array<[number, string]> })) };
+  loki.queryRange = async (p) => {
+    requests.push(p.query);
+    const service = /service_name="([^"]+)"/.exec(p.query)?.[1] ?? "others";
+    const n = Math.min(p.limit ?? 1000, 1000);
+    return { type: "streams", streams: [{ labels: { server: "ovh-prod-1", service_name: service, detected_level: "error" }, values: Array.from({ length: n }, (_, i): [bigint, string] => [p.end - BigInt(i + 1), `${service} failure kind ${service}`]) }] };
+  };
+  const { call } = await connect([opsLogsSummary], { loki });
+  const r = await call("ops_logs_summary", { since: "24h", top: 10 });
+  assert.ok(!r.isError, textOf(r));
+  assert.ok(!requests.some((q) => q.includes('service_name="?"')));
+  assert.equal(requests.filter((q) => q.includes("service_name!~")).length > 0, true);
+  assert.match(requests.find((q) => q.includes("service_name!~"))!, /service_name!~"svc_big\|svc_mid\|svc_small"/);
+  const patterns = items(r).filter((i) => i.kind === "pattern");
+  assert.deepEqual(patterns.map((i) => i.service).sort(), ["others", "svc_big", "svc_mid", "svc_small"]);
+  assert.ok(patterns.every((i) => i.sampled === true));
+  const used = patterns.reduce((n, i) => n + (i.count as number), 0);
+  assert.ok(used > 4500 && used <= 5200, `${used} lines`);
+  assert.match(env(r).summary, /patterns from the newest \d+ of 23600 lines, counts are sampled/);
+  assert.ok(patterns.find((i) => i.service === "svc_big")!.count > 1000, "a share above one page is paged");
+});
+
+test("ops_logs_summary says how many service rows and patterns are not shown", async () => {
+  const errs = Array.from({ length: 12 }, (_, i): FakeLine => ({ ns: ns(i + 1), line: `kind ${"abcdefghijkl"[i]} failed`.replace(/\d/g, "x") + ` ${"q".repeat(i + 1)}` }));
+  const loki = new FakeLoki(errs);
+  loki.instant = { type: "series", series: Array.from({ length: 25 }, (_, i) => ({ labels: { server: "ovh-prod-1", service_name: `svc${i}`, detected_level: "error" }, points: [[1, "1"]] as Array<[number, string]> })) };
+  const { call } = await connect([opsLogsSummary], { loki });
+  const r = await call("ops_logs_summary", { since: "24h", top: 1 });
+  assert.match(env(r).summary, /5 more service rows not shown/);
+  assert.match(env(r).summary, /\d+ more patterns not shown/);
 });
 
 test("ops_logs_query_raw: log queries are capped to 24h, metric queries to 7d and 20 series x 60 points", async () => {
@@ -282,4 +318,33 @@ test("sampling stops paging when its time budget is spent", async () => {
   const got = await sampleEntries(loki, "q", 0n, ns(0) + 1n, 5000, 0);
   assert.equal(got.length, 1000);
   assert.equal(loki.ranges.length, 1);
+});
+
+test("the overview marks error patterns sampled when the newest 5000 lines were all used", async () => {
+  const loki = new FakeLoki(lines(5200, (i) => `level=error boom ${i}`));
+  const { call } = await connect([overviewTool([logsSection])], { loki });
+  const r = await call("ops_overview", { server: "ovh-prod-1", since: "24h" });
+  assert.equal(items(r)[0]!.logs.sampled, true);
+  assert.match(env(r).summary, /top carapp_php x5000 \(sampled from the newest 5000 lines\)/);
+});
+
+test("ops_logs_query keeps the first line whole when it fits and only shortens it, with an ellipsis, when it does not", async () => {
+  const long = `${"é".repeat(399)}!`;
+  const { call } = await connect([opsLogsQuery], { loki: new FakeLoki([{ ns: ns(1000), line: long }]) });
+  const roomy = items(await call("ops_logs_query", {}))[0]!.line as string;
+  assert.equal(roomy, long);
+  const tight = items(await call("ops_logs_query", { max_bytes: 1024 }))[0]!.line as string;
+  assert.ok(tight.endsWith("…") && tight.length < long.length);
+});
+
+test("sampling says whether lines were left out: exactly 5000 lines are complete, one more is capped", async () => {
+  const { sampleEntries: sample } = await import("../logs/fetch");
+  assert.equal((await sample(new FakeLoki(lines(5000)), "q", 0n, ns(0) + 1n)).truncated, false);
+  assert.equal((await sample(new FakeLoki(lines(5001)), "q", 0n, ns(0) + 1n)).truncated, true);
+});
+
+test("the first line of a page never overflows: a budget smaller than the ellipsis gives an empty line", async () => {
+  const { call } = await connect([opsLogsQuery], { loki: new FakeLoki([{ ns: ns(1000), line: "é".repeat(300) }]) });
+  const line = items(await call("ops_logs_query", { max_bytes: 1024 }))[0]!.line as string;
+  assert.ok(Buffer.byteLength(JSON.stringify(line)) < 1024);
 });

@@ -34,7 +34,8 @@ export async function resolveTraefikNames(ctx: ToolContext, server: ServerEntry,
   const scope = traefikScope(server.slug, service, declared);
   let sharedWith: string[] = [];
   let sharingUnknown = false;
-  if (declared.length > 0) {
+  // Placeholder services (dummy-svc) exist only to satisfy Traefik: sharing them means nothing.
+  if (declared.some((n) => !/^dummy([-_]|$)/i.test(n))) {
     const all = await tolerant(() => source.listServices({}, { signal: ctx.signal }));
     sharingUnknown = all === undefined;
     sharedWith = (all ?? []).filter((s) => s.name !== service && s.traefik_services?.some((n) => declared.includes(n))).map((s) => s.name).slice(0, MAX_SHARED);

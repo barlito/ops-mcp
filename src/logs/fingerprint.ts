@@ -23,6 +23,14 @@ const DURATION = String.raw`(?<![\w.])(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|seconds|se
 const RULES: [RegExp, string | ((m: string) => string)][] = [
   [/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, "<ts>"],
   [new RegExp(String.raw`\b${MONTH}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?`, "g"), "<ts>"],
+  // Log lines embedding other log lines: stream selectors ({a="b", c="d"}, also with escaped quotes) are one placeholder.
+  [/\{[A-Za-z_]\w*=~?\\?"[^{}]{0,1000}\}/g, "<selector>"],
+  // A 404 scan: the URL (and its referer) never splits a pattern.
+  [/(No route found for\s+\\?"(?:[A-Z]+\s+)?)[^"\\]{0,2000}(\\?")/g, "$1<url>$2"],
+  [/\(from \\?"[^"\\]{0,2000}\\?"\)/g, "(from <url>)"],
+  // Long comma-separated lists (algorithms, hosts, ...), or space-separated algorithm-like names.
+  [/(?:[\w@.+-]{2,40},\s*){5,}[\w@.+-]{2,40}/g, "<list>"],
+  [/(?<![a-z0-9@.-])(?:[a-z0-9]+(?:-[a-z0-9@.]+)+ ){5,}[a-z0-9]+(?:-[a-z0-9@.]+)+/g, "<list>"],
   // A query string; `?->` is a PHP null-safe call.
   [/(?<=[\w/.~%-])\?(?!->)[^\s"']+/g, "?<q>"],
   // Random-looking path segments only: ULIDs, or 16+ base62 characters with several digits and no separator or extension.
@@ -35,6 +43,9 @@ const RULES: [RegExp, string | ((m: string) => string)][] = [
   [/(?<![\w:])(?=[0-9a-f:]*(?:::|(?:[0-9a-f]{1,4}:){7}))(?=[0-9a-f:]*[0-9a-f])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{1,4}|(?<=::))(?!\w|:[\w:])/gi, "<ip>"],
   [new RegExp(DURATION, "g"), "<dur>"],
   [/\b(?:0x)?[0-9a-f]{8,}\b/gi, "<hex>"],
+  // A long quoted value that IS another log line (it starts with level=, msg=, ts= or a timestamp): the whole entry is noise.
+  // A message that merely mentions one keeps its cause; its selectors and timestamps are already placeholders.
+  [/"(?:level=|msg=|ts=|time=|<ts>)(?:[^"\\\n]|\\.){80,2000}"/g, "<entry>"],
   // A token quoted with escaped quotes (\"bob\") first, so the quotes never pair up with the next ones.
   [/\\"[^"\\\s]{0,512}\\"/g, "<qstr>"],
   // Quoted tokens without whitespace; a quoted message keeps its words. Whole strings are matched so quotes never pair up wrongly.
@@ -64,6 +75,7 @@ export interface PatternGroup {
   pattern: string;
   // Hash of the full fingerprint, what groups and compares; `pattern` is its shortened display form.
   key: string;
+  full: string;
   count: number;
   first: bigint;
   last: bigint;
@@ -82,14 +94,32 @@ export function shorten(text: string, max: number): string {
   return `${text.slice(0, head)}…${text.slice(tail)}`;
 }
 
+// Two different causes can display the same shortened text: widen the display until they differ, else number the variants.
+export function distinctDisplay(groups: PatternGroup[]): PatternGroup[] {
+  const byDisplay = new Map<string, PatternGroup[]>();
+  for (const g of groups) {
+    const key = [g.server, g.service, g.level, g.pattern].join("\u0000");
+    byDisplay.set(key, [...(byDisplay.get(key) ?? []), g]);
+  }
+  return [...byDisplay.values()].flatMap((same) => {
+    if (same.length === 1) return same;
+    for (const width of [320, 640, 1280]) {
+      const widened = same.map((g) => shorten(g.full, width));
+      if (new Set(widened).size === same.length) return same.map((g, i) => ({ ...g, pattern: widened[i]! }));
+    }
+    return same.map((g, i) => ({ ...g, pattern: `${g.pattern} (variant ${i + 1})` }));
+  });
+}
+
 const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 32);
 // Fingerprinting is linear but a flood of very long lines is not free: past the budget the rest is skipped.
 const GROUP_BUDGET_MS = 1500;
 
-export type PatternGroups = PatternGroup[] & { skipped: number };
+// `skipped`: lines left out by the time budget; `capped`: the sample did not hold every line (cap or time).
+export type PatternGroups = PatternGroup[] & { skipped: number; capped: boolean };
 
 // One group per (server, service, level, pattern); the example is the most recent redacted line.
-export function groupPatterns(entries: LogEntry[], exampleChars = PATTERN_CHARS, budgetMs = GROUP_BUDGET_MS): PatternGroups {
+export function groupPatterns(entries: LogEntry[] & { truncated?: boolean }, exampleChars = PATTERN_CHARS, budgetMs = GROUP_BUDGET_MS): PatternGroups {
   const groups = new Map<string, PatternGroup>();
   const started = performance.now();
   let skipped = 0;
@@ -103,7 +133,7 @@ export function groupPatterns(entries: LogEntry[], exampleChars = PATTERN_CHARS,
     const key = [e.server, e.service, e.level, hashOf(full)].join("\u0000");
     const g = groups.get(key);
     if (!g) {
-      groups.set(key, { server: e.server, service: e.service, level: e.level, pattern: shorten(full, PATTERN_CHARS), key: hashOf(full), count: 1, first: e.ns, last: e.ns, example: shorten(clean, exampleChars) });
+      groups.set(key, { server: e.server, service: e.service, level: e.level, pattern: shorten(full, PATTERN_CHARS), key: hashOf(full), full, count: 1, first: e.ns, last: e.ns, example: shorten(clean, exampleChars) });
     } else {
       g.count++;
       if (e.ns < g.first) g.first = e.ns;
@@ -113,5 +143,5 @@ export function groupPatterns(entries: LogEntry[], exampleChars = PATTERN_CHARS,
       }
     }
   }
-  return Object.assign([...groups.values()], { skipped });
+  return Object.assign([...groups.values()], { skipped, capped: skipped > 0 || entries.truncated === true });
 }

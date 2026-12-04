@@ -79,15 +79,22 @@ export function stats(values: number[]): Stats {
   };
 }
 
-export const STALE = "last sample is older than the end of the window";
+const age = (seconds: number): string => (seconds < 120 ? `${Math.round(seconds)} s` : seconds < 7200 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds / 3600)} h`);
 
-// `staleBefore` (unix seconds): a last sample older than it is flagged.
-export function metricItem(metric: string, unit: string, series: PromSeries | undefined, emptyNote = NO_DATA, staleBefore?: number): MetricItem {
+// Stale when the last sample is older than the window end by more than `tolerance` seconds (2 scrape intervals + the step).
+export interface Freshness {
+  end: number;
+  tolerance: number;
+}
+
+export const freshness = (windowEnd: Date, step: number): Freshness => ({ end: windowEnd.getTime() / 1000, tolerance: step + 2 * SCRAPE_SECONDS });
+
+export function metricItem(metric: string, unit: string, series: PromSeries | undefined, emptyNote = NO_DATA, fresh?: Freshness): MetricItem {
   const values = series?.points.map(([, v]) => v) ?? [];
   if (values.length === 0) return { metric, unit, ...stats(values), points: [], sparkline: "", note: emptyNote };
   const shown = downsample(values, SPARKLINE_POINTS).map(sig);
-  const stale = staleBefore !== undefined && series!.points[series!.points.length - 1]![0] < staleBefore;
-  return { metric, unit, ...stats(values), points: shown, sparkline: sparkline(shown), ...(stale ? { note: STALE } : {}) };
+  const lag = fresh === undefined ? 0 : fresh.end - series!.points[series!.points.length - 1]![0];
+  return { metric, unit, ...stats(values), points: shown, sparkline: sparkline(shown), ...(fresh !== undefined && lag > fresh.tolerance ? { note: `last sample is ${age(lag)} older than the end of the window` } : {}) };
 }
 
 const fmt = (v: number | null): string => (v === null ? "n/a" : String(v));

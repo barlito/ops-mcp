@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanLine, fingerprint, groupPatterns, shorten, type LogEntry } from "./fingerprint";
+import { cleanLine, fingerprint, groupPatterns, distinctDisplay, shorten, type LogEntry, type PatternGroup } from "./fingerprint";
 
 test("lines differing by ids, addresses, numbers and timestamps share a pattern", () => {
   const lines = [
@@ -85,7 +85,7 @@ test("access-log lines collapse query strings and random segments but keep disti
 });
 
 test("fingerprinting stays linear on adversarial input", () => {
-  const inputs = ["a:".repeat(2000), "/".repeat(4000), "1:".repeat(2000), "?".repeat(4000), `${"a".repeat(3000)}/`, "0123456789".repeat(400), "/ab".repeat(1300)];
+  const inputs = ["a:".repeat(2000), "/".repeat(4000), "1:".repeat(2000), "?".repeat(4000), `${"a".repeat(3000)}/`, "0123456789".repeat(400), "/ab".repeat(1300), '{a="'.repeat(2000), "ab,".repeat(4000), "ab, ".repeat(4000), "a-b ".repeat(4000), 'No route found for "'.repeat(600), `"${"x".repeat(1900)}`, "(from \"".repeat(1000)];
   const t = performance.now();
   for (const input of inputs) fingerprint(input);
   assert.ok(performance.now() - t < 1000, `took ${performance.now() - t} ms`);
@@ -187,4 +187,67 @@ test("composed durations, uppercase units, Zulu clock times and null-safe calls"
 test("shorten does not split surrogate pairs", () => {
   const text = "😀".repeat(200);
   for (const max of [20, 21, 33, 100]) assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(shorten(text, max)), `max ${max}`);
+});
+
+test("lines embedding other log lines group by cause: selector blocks and quoted entries collapse", () => {
+  const loki = (labels: string, ts: string) => `entry for stream '{${labels}}' has timestamp too old: ${ts}, oldest acceptable timestamp is: 2026-12-02T10:00:00Z`;
+  assert.equal(fingerprint(loki('service_name="a_php", server="x", detected_level="error"', "2026-12-03T10:00:00Z")), fingerprint(loki('server="y", service_name="b_db"', "2026-12-01T01:02:03Z")));
+  const alloy = (stream: string, n: number) => `level=error ts=2026-12-03T10:00:0${n}Z msg="final error sending batch" status=400 error="server returned HTTP status 400 Bad Request (400): entry for stream '{service_name=\\"${stream}\\", server=\\"x\\"}' has timestamp too old: 2026-12-03T09:00:00Z, oldest acceptable timestamp is: 2026-12-02T10:00:00Z"`;
+  assert.equal(fingerprint(alloy("a_php", 1)), fingerprint(alloy("zzz_worker", 2)));
+});
+
+test("404 scans of NotFoundHttpException collapse to one pattern whatever the URL", () => {
+  const line = (url: string) => `Symfony\\Component\\HttpKernel\\Exception\\NotFoundHttpException: No route found for "GET ${url}" (from "https://ref.example.com/a")`;
+  const a = fingerprint(line("https://ytcg.example.com/wp-login.php"));
+  assert.equal(a, fingerprint(line("https://ytcg.example.com/.env?x=1")));
+  assert.equal(a, fingerprint(line("/admin/config.php")));
+  assert.match(a, /No route found for "GET <url>" \(from <url>\)/);
+});
+
+test("long comma-separated lists collapse, short ones and plain sentences stay", () => {
+  const algos = (list: string) => `Unsupported algorithm. Supported: ${list}`;
+  assert.equal(fingerprint(algos("aes128-ctr, aes192-ctr, aes256-ctr, chacha20-poly1305@openssh.com, hmac-sha2-256, hmac-sha2-512")), "Unsupported algorithm. Supported: <list>");
+  assert.equal(fingerprint(algos("aes128-ctr,aes192-ctr,aes256-ctr,hmac-sha1,hmac-sha2-256,none")), "Unsupported algorithm. Supported: <list>");
+  assert.equal(fingerprint("tried a, b and c in order"), "tried a, b and c in order");
+  assert.equal(fingerprint("disk full on the data volume right now"), "disk full on the data volume right now");
+});
+
+test("distinct causes that display the same are made distinct, never merged", () => {
+  const g = (key: string, full: string): PatternGroup => ({ server: "s", service: "x", level: "error", pattern: shorten(full, 40), key, full, count: 1, first: 1n, last: 1n, example: "e" });
+  const head = "same head ".repeat(10);
+  const tail = " same tail".repeat(5);
+  const a = g("k1", `${head}cause A in the middle${tail}`);
+  const b = g("k2", `${head}cause B in the middle${tail}`);
+  assert.equal(a.pattern, b.pattern);
+  const out = distinctDisplay([a, b, { ...g("k3", "other"), service: "y" }]);
+  assert.equal(out.length, 3);
+  assert.notEqual(out[0]!.pattern, out[1]!.pattern);
+  assert.ok(out[0]!.pattern.includes("cause A") && out[1]!.pattern.includes("cause B"));
+  const same = distinctDisplay([g("k1", "z".repeat(5000)), g("k2", `${"z".repeat(2500)}y${"z".repeat(2499)}`)]);
+  assert.match(same[0]!.pattern, /\(variant 1\)$/);
+  assert.match(same[1]!.pattern, /\(variant 2\)$/);
+});
+
+test("embedded entries: only a value that starts with a log line collapses, the cause of a message mentioning one stays", () => {
+  const alloy = (cause: string) => `level=error ts=2026-12-03T10:00:00Z msg="final error sending batch" error="server returned HTTP status ${cause} entry for stream '{service_name=\\"a\\"}' reason follows ${"padding ".repeat(15)}"`;
+  const tooOld = fingerprint(alloy("400 Bad Request (400): has timestamp too old"));
+  const tooBig = fingerprint(alloy("400 Bad Request (400): Max entry size exceeded"));
+  assert.notEqual(tooOld, tooBig);
+  assert.match(tooOld, /timestamp too old/);
+  assert.match(tooBig, /Max entry size exceeded/);
+  const loki = (c: string) => `Loki error: ${c}`;
+  assert.notEqual(fingerprint(loki("400 entry too far behind, oldest acceptable timestamp is: 2026-12-02T10:00:00Z")), fingerprint(loki("429 Ingestion rate limit exceeded for user fake (limit: 4194304 bytes/sec)")));
+  const php = (date: string) => `RuntimeException: Cannot process invoice on ${date} for the customer account because the ledger is locked ${"x ".repeat(60)}`;
+  assert.equal(fingerprint(php("2026-12-03")), fingerprint(php("2026-11-01")).replace(/<n>/g, "<n>"));
+  const wrapped = (n: string) => `msg="retry" detail="level=error msg=boom ${n} ${"y".repeat(100)}"`;
+  assert.match(fingerprint(wrapped("1")), /detail=<entry>/);
+});
+
+test("fingerprinting stays linear at 16 KB and 64 KB", () => {
+  const unit = ['{a="', "ab,", "ab, ", "a-b ", 'No route found for "', "(from \"", "/ab", "a:", "1m", 'x="', "\\", "?"];
+  for (const size of [16 * 1024, 64 * 1024]) {
+    const t = performance.now();
+    for (const u of unit) fingerprint(u.repeat(Math.ceil(size / u.length)));
+    assert.ok(performance.now() - t < 3000, `${size}: ${performance.now() - t} ms`);
+  }
 });

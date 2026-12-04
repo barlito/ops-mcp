@@ -92,7 +92,7 @@ test("compares equal windows around the deploy: deltas, top 3 new error patterns
   const patterns = (r.structuredContent?.items as Item[]).filter((i) => i.kind === "pattern");
   assert.deepEqual(patterns.map((p) => p.count), [20, 10, 6]);
   assert.ok(patterns.every((p) => !p.pattern.includes("timeout talking") && !p.pattern.includes("Single oddity")));
-  assert.equal(r.structuredContent?.summary, "carapp_php v1.4.3: errors 2→42, 5xx 0.1%→3.2%, p95 180→950 ms, 3 new error patterns, 2 failed tasks after");
+  assert.equal(r.structuredContent?.summary, "carapp_php v1.4.3: errors 2→42, 5xx 0.1%→3.2% of 0.1→3.2 req, p95 180→950 ms, 3 new error patterns, 2 failed tasks after");
   assert.deepEqual(r.structuredContent?.window, { from: "2026-06-01T11:00:00.000Z", to: "2026-06-01T12:00:00.000Z" });
   assert.ok(seen.some((q) => q.includes(String.raw`service=~"(carapp_php|carapp|carapp\\-php)@.+"`) && q.includes('server="ovh-prod-1"')));
   assert.match(textOf(r), /^error_logs \(lines\) 2 -> 42 \(\+40\)/m);
@@ -312,4 +312,25 @@ test("new patterns are compared on the full fingerprint, so two causes behind a 
   const patterns = ((await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).structuredContent?.items as Item[]).filter((i) => i.kind === "pattern");
   assert.equal(patterns.length, 1);
   assert.match(patterns[0]!.pattern, /permission denied/);
+});
+
+test("a p95 inside the first histogram bucket is an upper bound, and the request count sits next to the 5xx rate", async () => {
+  const seen: string[] = [];
+  const bounded = fakeProm({
+    query: async (q, at) => {
+      seen.push(q);
+      if (q.startsWith("count by (service)")) return [{ labels: { service: "carapp_php@docker" }, value: 1 }];
+      if (q.includes("histogram_quantile")) return [{ labels: {}, value: at.getTime() > ts ? 400 : 100 }];
+      if (q.includes("container_start_time_seconds")) return [{ labels: {}, value: 1 }];
+      if (q.includes('code=~"5.."')) return [{ labels: {}, value: at.getTime() > ts ? 2 : 0 }];
+      return [{ labels: {}, value: at.getTime() > ts ? 1500 : 1200 }];
+    },
+  });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: bounded });
+  const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
+  const m = metrics(r);
+  assert.match(m.get("traefik_p95_latency")!.note, /below 100 ms \(first histogram bucket, assuming Traefik default buckets\): upper bound/);
+  assert.deepEqual([m.get("traefik_requests")!.before, m.get("traefik_requests")!.after], [1200, 1500]);
+  assert.match(r.structuredContent?.summary as string, /5xx .*% of 1200→1500 req, p95 <100→400 ms/);
+  assert.ok(seen.some((q) => q.includes("clamp_min(histogram_quantile(0.95") && q.includes(", 0.1)")));
 });

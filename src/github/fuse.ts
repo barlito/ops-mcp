@@ -2,9 +2,13 @@ import { z } from "zod";
 import type { Registry } from "../registry";
 import { type GhDeployment, isRepoName, isTagRef } from "./GitHubClient";
 
-// A deployment is created before its rollout reaches Swarm, never long after.
-const BEFORE_UPDATE_MS = 30 * 60_000;
-const AFTER_UPDATE_MS = 5 * 60_000;
+// A tagged deployment is created before its rollout reaches Swarm, never long after.
+const TAG_BEFORE_MS = 30 * 60_000;
+const TAG_AFTER_MS = 5 * 60_000;
+// A rollback (branch ref in a repo that deploys tags) and a branch deploy start their rollout right away.
+const BRANCH_AFTER_MS = 5 * 60_000;
+const BRANCH_BEFORE_MS = 30_000;
+export const DEFAULT_OWNER = "barlito";
 
 export const DeployLinkSchema = z.object({
   deployment_id: z.number(),
@@ -23,10 +27,31 @@ export type DeployLink = z.infer<typeof DeployLinkSchema>;
 export const bareTag = (tag: string): string => tag.replace(/^v/, "");
 
 export interface SwarmFacts {
+  // Start of the update (rollout start, else Swarm's updated_at).
   at: number;
-  // Image tags the update may carry (the restored one and, after a rollback, the failed one).
-  tags: string[];
+  // Current image, then the one that failed after an automatic rollback.
+  images: Array<{ name: string; tag?: string }>;
+  // The image differs from the previous one.
+  changed: boolean;
+  // The update carries a state (completed, rollback_completed, paused...).
+  hasState: boolean;
 }
+
+// The image path without its registry host.
+export function imagePath(name: string): string {
+  const parts = name.split("/");
+  return parts.length > 1 && /[.:]|^localhost$/.test(parts[0]!) ? parts.slice(1).join("/") : name;
+}
+
+// An image is the app's own when it lives under the GitHub owner (registry host ignored): the stack-to-repo resolution already
+// scopes the check to the right stack, and postgres, rabbitmq, adminer and other owners' images are never a deployment of the app.
+export function ownsImage(name: string, repo: string, defaultOwner = DEFAULT_OWNER): boolean {
+  const owner = repo.includes("/") ? repo.slice(0, repo.indexOf("/")) : defaultOwner;
+  const [imageOwner, image] = imagePath(name).split("/");
+  return image !== undefined && imageOwner!.toLowerCase() === owner.toLowerCase();
+}
+
+export const repoName = (repo: string): string => repo.slice(repo.lastIndexOf("/") + 1);
 
 // Repo of a service: the registry's stack_projects entry, else (one stack, one repo) the stack name, flagged as a guess.
 export function resolveRepoRef(service: { stack?: string }, registry: Registry): { repo: string; guess: boolean } | undefined {
@@ -37,19 +62,26 @@ export function resolveRepoRef(service: { stack?: string }, registry: Registry):
 
 export const resolveRepo = (service: Parameters<typeof resolveRepoRef>[0], registry: Registry): string | undefined => resolveRepoRef(service, registry)?.repo;
 
-export const repoName = (repo: string): string => repo.slice(repo.lastIndexOf("/") + 1);
 
 const nearest = (candidates: GhDeployment[], at: number): GhDeployment | undefined =>
   candidates.reduce<GhDeployment | undefined>((best, d) => (best === undefined || Math.abs(Date.parse(d.created_at) - at) < Math.abs(Date.parse(best.created_at) - at) ? d : best), undefined);
 
-// The deployment created just before the update (nearest in time) that is either tagged like one of its images
-// or has no tag (swarm-rollback runs on the default branch): a closer rollback wins over an older tagged deploy.
-export function matchDeployment(facts: SwarmFacts, deployments: GhDeployment[]): GhDeployment | undefined {
-  const tags = new Set(facts.tags.map(bareTag));
+// The deployment an update belongs to, the nearest in time among:
+// - a tagged deployment whose tag is the tag of one of the update's own images (created up to 30 min before, 5 after);
+// - a rollback (branch ref in a repo that deploys tags): the update has an own image, really changed (image or state), and starts within [-30 s, +5 min];
+// - a branch deployment of a repo without tags: the update starts within [-30 s, +5 min] and really changed (image or state).
+// An image that is not the app's (postgres, rabbitmq) never matches: a stack deploy touches those services without deploying them.
+export function matchDeployment(facts: SwarmFacts, deployments: GhDeployment[], repo: string, owner = DEFAULT_OWNER): GhDeployment | undefined {
+  const own = facts.images.filter((i) => ownsImage(i.name, repo, owner));
+  const tags = new Set(own.flatMap((i) => (i.tag ? [bareTag(i.tag)] : [])));
   return nearest(
     deployments.filter((d) => {
       const age = facts.at - Date.parse(d.created_at);
-      return age >= -AFTER_UPDATE_MS && age <= BEFORE_UPDATE_MS && (!isTagRef(d.ref) || tags.has(bareTag(d.ref)));
+      // A deployment whose ref is unknown cannot be told from anything.
+      if (d.ref === "") return false;
+      if (isTagRef(d.ref)) return age >= -TAG_AFTER_MS && age <= TAG_BEFORE_MS && tags.has(bareTag(d.ref));
+      if (age < -BRANCH_BEFORE_MS || age > BRANCH_AFTER_MS || !(facts.changed || facts.hasState)) return false;
+      return d.rollback ? own.length > 0 : true;
     }),
     facts.at,
   );
@@ -62,7 +94,7 @@ export function linkOf(d: GhDeployment, swarmTag?: string): DeployLink {
     deployment_id: d.id,
     kind: d.rollback ? "rollback" : "deploy",
     ...(tag ? { tag } : {}),
-    ...(branch ? { ref: d.ref } : {}),
+    ...(branch && d.ref !== "" ? { ref: d.ref } : {}),
     sha: d.sha.slice(0, 7),
     status: d.status,
     ...(d.run_url ? { run_url: d.run_url } : {}),

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanLine, fingerprint, groupPatterns, mergeDisplayed, shorten, type LogEntry, type PatternGroup } from "./fingerprint";
+import { cleanLine, fingerprint, groupPatterns, distinctDisplay, shorten, type LogEntry, type PatternGroup } from "./fingerprint";
 
 test("lines differing by ids, addresses, numbers and timestamps share a pattern", () => {
   const lines = [
@@ -194,9 +194,6 @@ test("lines embedding other log lines group by cause: selector blocks and quoted
   assert.equal(fingerprint(loki('service_name="a_php", server="x", detected_level="error"', "2026-12-03T10:00:00Z")), fingerprint(loki('server="y", service_name="b_db"', "2026-12-01T01:02:03Z")));
   const alloy = (stream: string, n: number) => `level=error ts=2026-12-03T10:00:0${n}Z msg="final error sending batch" status=400 error="server returned HTTP status 400 Bad Request (400): entry for stream '{service_name=\\"${stream}\\", server=\\"x\\"}' has timestamp too old: 2026-12-03T09:00:00Z, oldest acceptable timestamp is: 2026-12-02T10:00:00Z"`;
   assert.equal(fingerprint(alloy("a_php", 1)), fingerprint(alloy("zzz_worker", 2)));
-  const wrapped = (inner: string) => `level=warn msg="retrying" detail="${inner} level=error msg=${"x".repeat(120)}"`;
-  assert.equal(fingerprint(wrapped("boom one")), fingerprint(wrapped("boom two")));
-  assert.match(fingerprint(wrapped("boom one")), /detail=<entry>/);
 });
 
 test("404 scans of NotFoundHttpException collapse to one pattern whatever the URL", () => {
@@ -215,9 +212,42 @@ test("long comma-separated lists collapse, short ones and plain sentences stay",
   assert.equal(fingerprint("disk full on the data volume right now"), "disk full on the data volume right now");
 });
 
-test("mergeDisplayed sums the groups that display the same pattern", () => {
-  const g = (key: string, count: number, last: bigint, example: string): PatternGroup => ({ server: "s", service: "x", level: "error", pattern: "same", key, count, first: last, last, example });
-  const merged = mergeDisplayed([g("k1", 3, 5n, "old"), g("k2", 4, 9n, "new"), { ...g("k3", 1, 1n, "other"), service: "y" }]);
-  assert.equal(merged.length, 2);
-  assert.deepEqual(merged.map((m) => [m.service, m.count, m.example]), [["x", 7, "new"], ["y", 1, "other"]]);
+test("distinct causes that display the same are made distinct, never merged", () => {
+  const g = (key: string, full: string): PatternGroup => ({ server: "s", service: "x", level: "error", pattern: shorten(full, 40), key, full, count: 1, first: 1n, last: 1n, example: "e" });
+  const head = "same head ".repeat(10);
+  const tail = " same tail".repeat(5);
+  const a = g("k1", `${head}cause A in the middle${tail}`);
+  const b = g("k2", `${head}cause B in the middle${tail}`);
+  assert.equal(a.pattern, b.pattern);
+  const out = distinctDisplay([a, b, { ...g("k3", "other"), service: "y" }]);
+  assert.equal(out.length, 3);
+  assert.notEqual(out[0]!.pattern, out[1]!.pattern);
+  assert.ok(out[0]!.pattern.includes("cause A") && out[1]!.pattern.includes("cause B"));
+  const same = distinctDisplay([g("k1", "z".repeat(5000)), g("k2", `${"z".repeat(2500)}y${"z".repeat(2499)}`)]);
+  assert.match(same[0]!.pattern, /\(variant 1\)$/);
+  assert.match(same[1]!.pattern, /\(variant 2\)$/);
+});
+
+test("embedded entries: only a value that starts with a log line collapses, the cause of a message mentioning one stays", () => {
+  const alloy = (cause: string) => `level=error ts=2026-12-03T10:00:00Z msg="final error sending batch" error="server returned HTTP status ${cause} entry for stream '{service_name=\\"a\\"}' reason follows ${"padding ".repeat(15)}"`;
+  const tooOld = fingerprint(alloy("400 Bad Request (400): has timestamp too old"));
+  const tooBig = fingerprint(alloy("400 Bad Request (400): Max entry size exceeded"));
+  assert.notEqual(tooOld, tooBig);
+  assert.match(tooOld, /timestamp too old/);
+  assert.match(tooBig, /Max entry size exceeded/);
+  const loki = (c: string) => `Loki error: ${c}`;
+  assert.notEqual(fingerprint(loki("400 entry too far behind, oldest acceptable timestamp is: 2026-12-02T10:00:00Z")), fingerprint(loki("429 Ingestion rate limit exceeded for user fake (limit: 4194304 bytes/sec)")));
+  const php = (date: string) => `RuntimeException: Cannot process invoice on ${date} for the customer account because the ledger is locked ${"x ".repeat(60)}`;
+  assert.equal(fingerprint(php("2026-12-03")), fingerprint(php("2026-11-01")).replace(/<n>/g, "<n>"));
+  const wrapped = (n: string) => `msg="retry" detail="level=error msg=boom ${n} ${"y".repeat(100)}"`;
+  assert.match(fingerprint(wrapped("1")), /detail=<entry>/);
+});
+
+test("fingerprinting stays linear at 16 KB and 64 KB", () => {
+  const unit = ['{a="', "ab,", "ab, ", "a-b ", 'No route found for "', "(from \"", "/ab", "a:", "1m", 'x="', "\\", "?"];
+  for (const size of [16 * 1024, 64 * 1024]) {
+    const t = performance.now();
+    for (const u of unit) fingerprint(u.repeat(Math.ceil(size / u.length)));
+    assert.ok(performance.now() - t < 3000, `${size}: ${performance.now() - t} ms`);
+  }
 });

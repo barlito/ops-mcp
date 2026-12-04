@@ -25,11 +25,14 @@ export class GrafanaClient implements AlertSource {
   }
 }
 
-// Unset URL, or a token file holding nothing or the `unset` placeholder: Grafana is off. Unreadable token: warn once and answer every call with an error that ops_alerts reports as a note.
+const DEFAULT_GRAFANA_URL = "http://grafana:3000";
+
+// Neither URL nor token file, or a token file holding nothing or the `unset` placeholder: Grafana is off. Unreadable token: warn once and answer every call with an error that ops_alerts reports as a note.
 export function grafanaFromEnv(env: NodeJS.ProcessEnv): AlertSource | undefined {
-  const url = env.GRAFANA_URL?.trim();
-  if (!url) return undefined;
   const file = env.GRAFANA_TOKEN_FILE?.trim();
+  const configuredUrl = env.GRAFANA_URL?.trim();
+  if (!configuredUrl && !file) return undefined;
+  const url = configuredUrl || DEFAULT_GRAFANA_URL;
   try {
     if (!file) throw new Error("GRAFANA_TOKEN_FILE is not set");
     const token = readFileSync(file, "utf8").trim();

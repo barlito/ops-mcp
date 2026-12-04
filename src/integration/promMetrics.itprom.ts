@@ -175,7 +175,7 @@ test("ops_alerts and the overview sections see the firing and pending rules", as
   const { call, deps } = await connect(tools, { prom, now });
   const all = await call("ops_alerts");
   assert.deepEqual((all.structuredContent?.items as Array<{ name: string; state: string }>).map((a) => [a.name, a.state]), [["ItDiskFull", "firing"], ["ItSoon", "pending"]]);
-  assert.match(all.structuredContent?.summary as string, /^1 firing, 1 pending, 0 other \(sources: prometheus\)\. Grafana alerts not included/);
+  assert.match(all.structuredContent?.summary as string, /^Alert state unknown: Grafana is not configured\. 1 firing, 1 pending, 0 other \(sources: prometheus\)/);
   const scoped = await call("ops_alerts", { server: "ovh-prod-1", stack: "shop", service: "shop_web" });
   assert.deepEqual((scoped.structuredContent?.items as Array<{ name: string }>).map((a) => a.name), ["ItDiskFull"]);
 
@@ -183,7 +183,7 @@ test("ops_alerts and the overview sections see the firing and pending rules", as
   const window = { from: new Date(Date.now() - 3600_000), to: new Date() };
   const registry = testRegistry();
   const alerts = await alertsSection.collect(ctx, registry.servers, window);
-  assert.deepEqual(alerts.get("ovh-prod-1"), { firing: 1, names: ["ItDiskFull"], firing_without_server: 0, names_without_server: [], notes: ["Grafana alerts not included (Grafana not configured)"], rules_configured: true });
+  assert.deepEqual(alerts.get("ovh-prod-1"), { firing: 1, names: ["ItDiskFull"], firing_without_server: 0, names_without_server: [], notes: ["alert state unknown: Grafana is not configured"], grafana: "not_configured" });
   const metrics = await metricsSection.collect(ctx, registry.servers, window);
   const prod = metrics.get("ovh-prod-1")!;
   near(prod.cpu_pct, 25, 2, "overview cpu");

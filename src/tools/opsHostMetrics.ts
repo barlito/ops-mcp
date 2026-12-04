@@ -26,7 +26,7 @@ const formatItem = (i: Item): string =>
 export const opsHostMetrics = defineTool({
   name: "ops_host_metrics",
   description:
-    "Node metrics of a server over a window of at most 7 days: CPU %, load 1/5/15, RAM %, disk usage per mountpoint with the days left until full at the recent trend (null when it is not filling within a year), and disk I/O. One item per host and metric (per mountpoint for disks), each with min/max/avg/last and a sparkline (max 30 points).",
+    "Node metrics of a server over a window of at most 7 days: CPU %, load 1/5/15, RAM %, disk usage per mountpoint with the days left until full at the recent trend (null when it is not filling within a year), and disk I/O. One item per host and metric (per mountpoint for disks), each with min/max/avg/last and a sparkline (max 30 points). Where the series only start later than the window, stats cover the part with data and the summary says: metrics only from <ts>.",
   inputSchema,
   outputSchema: envelopeSchema(ItemSchema),
   formatItem,

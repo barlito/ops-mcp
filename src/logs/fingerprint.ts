@@ -20,7 +20,7 @@ const MONTH = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
 const DURATION = String.raw`(?<![\w.])(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|seconds|secs|sec|s|minutes|mins|min|m|hours|hrs|hr|h|days|d))+(?!\w)`;
 
 // Order matters: clock times go before IPv6, whose shape they share; queries and random path segments before the generic rules.
-const RULES: [RegExp, string | ((m: string) => string)][] = [
+const RULES: [RegExp, string | ((m: string, offset: number, whole: string) => string)][] = [
   [/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, "<ts>"],
   [new RegExp(String.raw`\b${MONTH}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?`, "g"), "<ts>"],
   // Log lines embedding other log lines: stream selectors ({a="b", c="d"}, also with escaped quotes) are one placeholder.
@@ -50,7 +50,8 @@ const RULES: [RegExp, string | ((m: string) => string)][] = [
   [/\\"[^"\\\s]{0,512}\\"/g, "<qstr>"],
   // Quoted tokens without whitespace; a quoted message keeps its words. Whole strings are matched so quotes never pair up wrongly.
   [/"(?:[^"\\\n]|\\.){0,512}"/g, (m) => (/\s/.test(m) ? m : '"<str>"')],
-  [/(?<![\d.])\d+(?:\.\d+)*/g, "<n>"],
+  // An HTTP-like status after "code" (error code: 400) tells failures apart: it stays.
+  [/(?<![\d.])\d+(?:\.\d+)*/g, (m, offset, whole) => (/^\d{3}$/.test(m) && /\bcode[:= ]{1,3}$/i.test(whole.slice(Math.max(0, offset - 12), offset)) ? m : "<n>")],
 ];
 
 // Lines that differ only by ids, addresses, numbers, timestamps or quoted tokens share a pattern.
@@ -111,6 +112,31 @@ export function distinctDisplay(groups: PatternGroup[]): PatternGroup[] {
   });
 }
 
+const MIN_TRUNCATED_PREFIX = 60;
+const MAX_MERGE_GROUPS = 1500;
+
+// A line cut short by its source (Alloy: `...has timest"`) is the beginning of the full one: when, minus its cut last word,
+// it is a prefix (of at least 60 characters) of another pattern of the same service and level, it counts there.
+function mergeTruncated(groups: PatternGroup[]): PatternGroup[] {
+  if (groups.length > MAX_MERGE_GROUPS) return groups;
+  const out: PatternGroup[] = [];
+  for (const g of [...groups].sort((a, b) => b.full.length - a.full.length)) {
+    const base = g.full.replace(/\S*$/, "").trimEnd();
+    const host = base.length >= MIN_TRUNCATED_PREFIX ? out.find((o) => o.server === g.server && o.service === g.service && o.level === g.level && o.full.length > g.full.length && o.full.startsWith(base)) : undefined;
+    if (!host) {
+      out.push(g);
+      continue;
+    }
+    host.count += g.count;
+    if (g.first < host.first) host.first = g.first;
+    if (g.last > host.last) {
+      host.last = g.last;
+      host.example = g.example;
+    }
+  }
+  return out;
+}
+
 const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 32);
 // Fingerprinting is linear but a flood of very long lines is not free: past the budget the rest is skipped.
 const GROUP_BUDGET_MS = 1500;
@@ -143,5 +169,5 @@ export function groupPatterns(entries: LogEntry[] & { truncated?: boolean }, exa
       }
     }
   }
-  return Object.assign([...groups.values()], { skipped, capped: skipped > 0 || entries.truncated === true });
+  return Object.assign(mergeTruncated([...groups.values()]), { skipped, capped: skipped > 0 || entries.truncated === true });
 }

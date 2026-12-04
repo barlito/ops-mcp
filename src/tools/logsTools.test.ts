@@ -116,7 +116,7 @@ test("ops_logs_summary: counts query, window caps, pattern grouping and size", a
   assert.equal(pattern.count, 30);
   assert.equal(pattern.pattern, "level=error order <n> failed for user <uuid> from <ip>");
   assert.deepEqual(out.filter((i) => i.kind === "count").map((i) => [i.level, i.count]), [["error", 30], ["warn", 4]]);
-  assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h, patterns from the newest 30 of 34 lines, counts are sampled\)/);
+  assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h, patterns sampled across services: newest 30 of 34 lines\)/);
   assert.ok(Buffer.byteLength(JSON.stringify(r.structuredContent)) < 4096);
 });
 
@@ -150,7 +150,7 @@ test("ops_logs_summary shares the 5000-line budget among the busiest services, p
   assert.ok(patterns.every((i) => i.sampled === true));
   const used = patterns.reduce((n, i) => n + (i.count as number), 0);
   assert.ok(used > 4500 && used <= 5200, `${used} lines`);
-  assert.match(env(r).summary, /patterns from the newest \d+ of 23600 lines, counts are sampled/);
+  assert.match(env(r).summary, /patterns sampled across services: newest \d+ of 23600 lines/);
   assert.ok(patterns.find((i) => i.service === "svc_big")!.count > 1000, "a share above one page is paged");
 });
 

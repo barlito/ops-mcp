@@ -20,7 +20,9 @@ function fitFirstLine(line: string, fixedBytes: number, maxBytes: number): strin
   if (size(line) <= budget) return line;
   let out = line;
   while (out.length > 0 && size(`${out}…`) > budget) out = out.slice(0, Math.floor(out.length * 0.8));
-  return /[\uD800-\uDBFF]$/.test(out) ? `${out.slice(0, -1)}…` : `${out}…`;
+  const shown = `${/[\uD800-\uDBFF]$/.test(out) ? out.slice(0, -1) : out}…`;
+  // Nothing fits (a budget smaller than the ellipsis): an empty line is the only thing that cannot overflow.
+  return size(shown) <= budget ? shown : "";
 }
 
 export const opsLogsQuery = defineTool({

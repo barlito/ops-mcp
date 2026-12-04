@@ -342,3 +342,9 @@ test("sampling says whether lines were left out: exactly 5000 lines are complete
   assert.equal((await sample(new FakeLoki(lines(5000)), "q", 0n, ns(0) + 1n)).truncated, false);
   assert.equal((await sample(new FakeLoki(lines(5001)), "q", 0n, ns(0) + 1n)).truncated, true);
 });
+
+test("the first line of a page never overflows: a budget smaller than the ellipsis gives an empty line", async () => {
+  const { call } = await connect([opsLogsQuery], { loki: new FakeLoki([{ ns: ns(1000), line: "é".repeat(300) }]) });
+  const line = items(await call("ops_logs_query", { max_bytes: 1024 }))[0]!.line as string;
+  assert.ok(Buffer.byteLength(JSON.stringify(line)) < 1024);
+});

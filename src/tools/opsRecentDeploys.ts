@@ -174,8 +174,8 @@ export const opsRecentDeploys = defineTool({
         const l = byKey.get(`${server.slug}/${s.name}`);
         const repo = l ? l.repo : resolveRepo(s, ctx.registry);
         markReached(repo, l ? l.reachedTags : s.image.tag && repo !== undefined && ownsImage(s.image.name, repo, ctx.github.owner) ? [s.image.tag] : []);
-        const facts: SwarmFacts = l ? { at: l.start, ...l.facts } : { at: timeOf(s.updated_at), images: [s.image], changed: true, hasState: false };
-        const d = repo === undefined ? undefined : matchDeployment(facts, byRepo.get(repo) ?? [], repo, ctx.github.owner);
+        // An update that was not looked up has no start, image history or state to judge by: it is never linked.
+        const d = !l || repo === undefined ? undefined : matchDeployment({ at: l.start, ...l.facts }, byRepo.get(repo) ?? [], repo, ctx.github.owner);
         if (!d) continue;
         matched.add(d.id);
         links.set(`${server.slug}/${s.name}`, linkOf(d, s.image.tag));

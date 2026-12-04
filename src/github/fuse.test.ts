@@ -102,3 +102,21 @@ test("ownsImage strips the registry and compares the owner", () => {
   assert.equal(ownsImage("localhost:5000/acme/web", "acme/web"), true);
   assert.equal(ownsImage("postgres", "carapp"), false);
 });
+
+test("an image of the owner but not of the app is not the app's: only <owner>/<repo> and <owner>/<repo>-<suffix> are", () => {
+  assert.equal(ownsImage("ghcr.io/barlito/youl-tcg-php", "barlito/youl-tcg"), true);
+  assert.equal(ownsImage("barlito/youl-tcg", "barlito/youl-tcg"), true);
+  assert.equal(ownsImage("barlito/youl-tcgx", "barlito/youl-tcg"), false);
+  assert.equal(ownsImage("barlito/other-app", "barlito/youl-tcg"), false);
+  assert.equal(ownsImage("barlito/carapp-php", "carapp"), true);
+});
+
+test("a rollback needs a real update and gets the same 30 s tolerance as a branch deploy; refs without v are tags; an unknown ref never matches", () => {
+  const rollback = ghDeployment({ id: 3, ref: "main", created_at: "2026-06-01T11:40:00Z", rollback: true });
+  const img = [{ ...own, tag: "v1.0.0" }];
+  assert.equal(matchDeployment(facts("2026-06-01T11:39:40Z", img), [rollback], REPO)?.id, 3);
+  assert.equal(matchDeployment(facts("2026-06-01T11:41:00Z", img, { changed: false, hasState: false }), [rollback], REPO), undefined);
+  const plain = ghDeployment({ id: 4, ref: "1.3.0", created_at: "2026-06-01T11:40:00Z" });
+  assert.equal(matchDeployment(facts("2026-06-01T11:41:00Z", [{ ...own, tag: "1.3.0" }]), [plain], REPO)?.id, 4);
+  assert.equal(matchDeployment(facts("2026-06-01T11:41:00Z", img), [ghDeployment({ id: 5, ref: "", rollback: false })], REPO), undefined);
+});

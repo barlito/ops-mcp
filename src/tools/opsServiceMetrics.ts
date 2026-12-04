@@ -54,7 +54,7 @@ export const opsServiceMetrics = defineTool({
       guessed ? "Traefik names guessed" : "",
     ].filter(Boolean);
     const shared = (i: MetricItem): MetricItem => (traefikNotes.length && i.last !== null ? { ...i, note: [...(i.note ? [i.note] : []), ...traefikNotes].join("; ") } : i);
-    const bounded = (i: MetricItem): MetricItem => (i.last !== null && i.last <= FIRST_BUCKET_S ? { ...i, note: [i.note, FIRST_BUCKET_NOTE].filter(Boolean).join("; ") } : i);
+    const bounded = (i: MetricItem): MetricItem => (i.min !== null && i.min <= FIRST_BUCKET_S ? { ...i, note: [i.note, FIRST_BUCKET_NOTE].filter(Boolean).join("; ") } : i);
     const all = [cpu, memory, memoryPct, restarts, rx, tx, shared(rps), shared(errors), shared(bounded(p95))];
     const withData = all.filter((i) => i.last !== null).length;
     // The generic "not running / not scraped" hint only makes sense when nothing at all was found.

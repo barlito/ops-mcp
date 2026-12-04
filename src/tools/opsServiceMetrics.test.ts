@@ -165,7 +165,7 @@ test("a p95 at the first histogram bucket is flagged as an upper bound, and a sa
   };
   const fresh = await run(100);
   assert.equal(fresh.find((i) => i.metric === "cpu")!.note, undefined);
-  assert.match(fresh.find((i) => i.metric === "traefik_p95_latency")!.note!, /below 100 ms \(first histogram bucket\): upper bound/);
+  assert.match(fresh.find((i) => i.metric === "traefik_p95_latency")!.note!, /below 100 ms \(first histogram bucket, assuming Traefik default buckets\): upper bound/);
   assert.ok(seen.some((q) => q.startsWith("clamp_min(histogram_quantile(0.95")));
   assert.match((await run(7200)).find((i) => i.metric === "cpu")!.note!, /last sample is 2 h older than the end of the window/);
 });
@@ -178,4 +178,14 @@ test("a service whose only Traefik service is a dummy gets no sharing note", asy
   });
   const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
   assert.equal(items.find((i) => i.metric === "traefik_requests")!.note, undefined);
+});
+
+test("the p95 upper-bound note also appears when only the minimum sits on the first bucket", async () => {
+  const end = 1780315200;
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("histogram_quantile") ? [{ labels: {}, points: [[end - 60, 0.1], [end, 0.8]] as Array<[number, number]> }] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "1h" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "traefik_p95_latency")!.note!, /upper bound/);
 });

@@ -329,7 +329,7 @@ test("a p95 inside the first histogram bucket is an upper bound, and the request
   const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: bounded });
   const r = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
   const m = metrics(r);
-  assert.match(m.get("traefik_p95_latency")!.note, /below 100 ms \(first histogram bucket\): upper bound/);
+  assert.match(m.get("traefik_p95_latency")!.note, /below 100 ms \(first histogram bucket, assuming Traefik default buckets\): upper bound/);
   assert.deepEqual([m.get("traefik_requests")!.before, m.get("traefik_requests")!.after], [1200, 1500]);
   assert.match(r.structuredContent?.summary as string, /5xx .*% of 1200→1500 req, p95 <100→400 ms/);
   assert.ok(seen.some((q) => q.includes("clamp_min(histogram_quantile(0.95") && q.includes(", 0.1)")));

@@ -43,13 +43,18 @@ export function imagePath(name: string): string {
   return parts.length > 1 && /[.:]|^localhost$/.test(parts[0]!) ? parts.slice(1).join("/") : name;
 }
 
-// An image belongs to the deployed app when it lives under the owner of the repository (barlito/carapp, ghcr.io/barlito/carapp-php):
-// postgres, rabbitmq, adminer and the like are shared images, never a deployment of the app.
+// An image belongs to the deployed app when it is `<owner>/<repo>` or `<owner>/<repo>-<suffix>` (ghcr.io/barlito/carapp,
+// barlito/youl-tcg-php): postgres, rabbitmq, adminer and other owners' images are never a deployment of the app.
 export function ownsImage(name: string, repo: string, defaultOwner = DEFAULT_OWNER): boolean {
   const owner = repo.includes("/") ? repo.slice(0, repo.indexOf("/")) : defaultOwner;
-  const path = imagePath(name).split("/");
-  return path.length >= 2 && path[0]!.toLowerCase() === owner.toLowerCase();
+  const app = repoName(repo).toLowerCase();
+  const [imageOwner, image] = imagePath(name).split("/");
+  if (image === undefined || imageOwner!.toLowerCase() !== owner.toLowerCase()) return false;
+  const lower = image.toLowerCase();
+  return lower === app || lower.startsWith(`${app}-`);
 }
+
+export const repoName = (repo: string): string => repo.slice(repo.lastIndexOf("/") + 1);
 
 // Repo of a service: the registry's stack_projects entry, else (one stack, one repo) the stack name, flagged as a guess.
 export function resolveRepoRef(service: { stack?: string }, registry: Registry): { repo: string; guess: boolean } | undefined {
@@ -60,14 +65,13 @@ export function resolveRepoRef(service: { stack?: string }, registry: Registry):
 
 export const resolveRepo = (service: Parameters<typeof resolveRepoRef>[0], registry: Registry): string | undefined => resolveRepoRef(service, registry)?.repo;
 
-export const repoName = (repo: string): string => repo.slice(repo.lastIndexOf("/") + 1);
 
 const nearest = (candidates: GhDeployment[], at: number): GhDeployment | undefined =>
   candidates.reduce<GhDeployment | undefined>((best, d) => (best === undefined || Math.abs(Date.parse(d.created_at) - at) < Math.abs(Date.parse(best.created_at) - at) ? d : best), undefined);
 
 // The deployment an update belongs to, the nearest in time among:
 // - a tagged deployment whose tag is the tag of one of the update's own images (created up to 30 min before, 5 after);
-// - a rollback (branch ref in a repo that deploys tags): the update has an own image and starts within 5 min after it;
+// - a rollback (branch ref in a repo that deploys tags): the update has an own image, really changed (image or state), and starts within [-30 s, +5 min];
 // - a branch deployment of a repo without tags: the update starts within [-30 s, +5 min] and really changed (image or state).
 // An image that is not the app's (postgres, rabbitmq) never matches: a stack deploy touches those services without deploying them.
 export function matchDeployment(facts: SwarmFacts, deployments: GhDeployment[], repo: string, owner = DEFAULT_OWNER): GhDeployment | undefined {
@@ -76,9 +80,11 @@ export function matchDeployment(facts: SwarmFacts, deployments: GhDeployment[], 
   return nearest(
     deployments.filter((d) => {
       const age = facts.at - Date.parse(d.created_at);
+      // A deployment whose ref is unknown cannot be told from anything.
+      if (d.ref === "") return false;
       if (isTagRef(d.ref)) return age >= -TAG_AFTER_MS && age <= TAG_BEFORE_MS && tags.has(bareTag(d.ref));
-      if (d.rollback) return own.length > 0 && age >= 0 && age <= BRANCH_AFTER_MS;
-      return age >= -BRANCH_BEFORE_MS && age <= BRANCH_AFTER_MS && (facts.changed || facts.hasState);
+      if (age < -BRANCH_BEFORE_MS || age > BRANCH_AFTER_MS || !(facts.changed || facts.hasState)) return false;
+      return d.rollback ? own.length > 0 : true;
     }),
     facts.at,
   );
@@ -91,7 +97,7 @@ export function linkOf(d: GhDeployment, swarmTag?: string): DeployLink {
     deployment_id: d.id,
     kind: d.rollback ? "rollback" : "deploy",
     ...(tag ? { tag } : {}),
-    ...(branch ? { ref: d.ref } : {}),
+    ...(branch && d.ref !== "" ? { ref: d.ref } : {}),
     sha: d.sha.slice(0, 7),
     status: d.status,
     ...(d.run_url ? { run_url: d.run_url } : {}),

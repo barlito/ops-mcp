@@ -196,3 +196,41 @@ test("a deploy_id of a branch deployment is labelled with the running image tag"
   assert.match(r.structuredContent?.summary as string, /^carapp_php v1\.4\.3 /);
   assert.doesNotMatch(r.structuredContent?.summary as string, /rolled back/);
 });
+
+test("a ts inside the current rollout is moved to its start and the summary says so", async () => {
+  const start = Date.parse("2026-06-01T11:28:00Z");
+  const status = { state: "completed", started_at: "2026-06-01T11:28:00.000Z", completed_at: "2026-06-01T11:31:00.000Z" };
+  const { call } = await connect([opsDeployImpact], { cluster: cluster({ status }), loki: logs(OLD, AFTER, start), prom: prom({ rate: [0.1, 3.2], p95: [180, 950], starts: [0, 2] }, [], start) });
+  const inside = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:31:00Z" });
+  assert.deepEqual(inside.structuredContent?.window, { from: "2026-06-01T10:58:00.000Z", to: "2026-06-01T11:58:00.000Z" });
+  assert.match(inside.structuredContent?.summary as string, /ts inside the rollout: using its start 11:28:00Z/);
+  const exact = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:28:00Z" });
+  assert.doesNotMatch(exact.structuredContent?.summary as string, /inside the rollout/);
+  const outside = await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: "2026-06-01T11:32:00Z" });
+  assert.doesNotMatch(outside.structuredContent?.summary as string, /inside the rollout/);
+  assert.equal((outside.structuredContent?.window as { from: string }).from, "2026-06-01T11:04:00.000Z");
+});
+
+test("the Traefik note names the side without traffic, and none appears when both have data", async () => {
+  const oneSided = fakeProm({
+    query: async (q, at) => {
+      if (q.startsWith("count by (service)")) return [{ labels: { service: "carapp_php@docker" }, value: 1 }];
+      if (q.includes("container_start_time_seconds")) return [{ labels: {}, value: 1 }];
+      return at.getTime() > ts ? [{ labels: {}, value: 2 }] : [];
+    },
+  });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: oneSided });
+  const m = metrics(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS }));
+  assert.match(m.get("traefik_5xx")!.note, /no Traefik traffic before the deploy/);
+  assert.doesNotMatch(m.get("traefik_5xx")!.note, /for this service name/);
+  const full = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: fullProm() });
+  assert.equal(metrics(await full.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("traefik_5xx")!.note, undefined);
+});
+
+test("the container_starts note only claims the rollout containers when the rollout starts in the after window", async () => {
+  const status = { state: "completed", started_at: "2026-06-01T11:00:00.000Z", completed_at: "2026-06-01T11:05:00.000Z" };
+  const early = await connect([opsDeployImpact], { cluster: cluster({ status }), loki: logs(OLD, AFTER), prom: fullProm() });
+  assert.equal(metrics(await early.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("container_starts")!.note, undefined);
+  const onTime = await connect([opsDeployImpact], { cluster: cluster({ status: { state: "completed", started_at: "2026-06-01T11:31:00.000Z" } }), loki: logs(OLD, AFTER), prom: fullProm() });
+  assert.match(metrics(await onTime.call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS })).get("container_starts")!.note, /rollout's own containers/);
+});

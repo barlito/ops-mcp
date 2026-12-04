@@ -73,7 +73,7 @@ function metric(name: string, unit: string, before: Reading, after: Reading, ...
 export const opsDeployImpact = defineTool({
   name: "ops_deploy_impact",
   description:
-    "Did a deploy break something? Compares equal windows before and after a deploy of one service: error log lines (error and above) and the top 3 new error patterns (present after, absent before), Traefik 5xx rate (%) and p95 latency (ms), container starts and Swarm failed tasks. Give deploy_id (GitHub deployment id from ops_recent_deploys, needs the GitHub token) or ts (RFC 3339 instant of the deploy). When deploy_id matches a Swarm update within 30 minutes, the rollout time of that update is the instant. If the after-window ends in the future both windows are shortened to the elapsed time, and the summary says so. A metric without data is null with a note. Container starts include the rollout's own containers. Traefik series are matched on the Swarm service name, its stack prefix or the auto-generated name; a note says when only the stack-level Traefik service matched.",
+    "Did a deploy break something? Compares equal windows before and after a deploy of one service: error log lines (error and above) and the top 3 new error patterns (present after, absent before), Traefik 5xx rate (%) and p95 latency (ms), container starts and Swarm failed tasks. Give deploy_id (GitHub deployment id from ops_recent_deploys, needs the GitHub token) or ts (RFC 3339 instant of the deploy; use started_at of ops_recent_deploys, not at). When deploy_id matches a Swarm update within 30 minutes, the rollout time of that update is the instant; a ts falling inside the service's current rollout is moved to its start and the summary says so. If the after-window ends in the future both windows are shortened to the elapsed time, and the summary says so. A metric without data is null with a note (Traefik: a note says which side had no traffic). Container starts include the rollout's own containers when the rollout starts inside the after window. Traefik series are matched on the Swarm service name, its stack prefix or the auto-generated name; a note says when only the stack-level Traefik service matched.",
   inputSchema: z.object({
     server: nameParam.describe("Server slug (see ops_list_servers)."),
     service: nameParam.describe("Full Swarm service name, e.g. carapp_php."),
@@ -98,6 +98,7 @@ export const opsDeployImpact = defineTool({
     let instant: number;
     let version: string | undefined;
     let rolledBack = false;
+    let movedToStart = false;
     if (args.deploy_id !== undefined) {
       if (!ctx.github) throw new ToolError("backend_unavailable", "GitHub Deployments are not configured: pass ts instead of deploy_id.");
       const repo = resolveRepo(service, ctx.registry);
@@ -111,6 +112,13 @@ export const opsDeployImpact = defineTool({
       version = linkOf(deployment, rolledOut ? service.image.tag : undefined).tag;
     } else {
       instant = parseInstant(args.ts!, "ts").getTime();
+      // A ts inside the current rollout (e.g. its end, as `at` of ops_recent_deploys) is moved to the rollout start.
+      const startedAt = service.update_status?.started_at ? timeOf(service.update_status.started_at) : undefined;
+      const endedAt = service.update_status?.completed_at ? timeOf(service.update_status.completed_at) : ctx.now().getTime();
+      if (startedAt !== undefined && instant > startedAt && instant <= endedAt) {
+        instant = startedAt;
+        movedToStart = true;
+      }
       const related = Math.abs(swarmAt - instant) <= ROLLOUT_MS;
       rolledBack = related && rollbackState;
       version = related && !rolledBack ? service.image.tag : undefined;
@@ -161,7 +169,10 @@ export const opsDeployImpact = defineTool({
     ]);
 
     const shared = stackLevelOnly(stack, matched.flatMap((s) => (s.labels.service ? [s.labels.service] : []))) ? `Traefik service ${matched.map((s) => s.labels.service).join(", ")} is shared by the whole stack` : undefined;
-    const noTraffic = "no Traefik traffic for this service name";
+    const traffic = (r: [Reading, Reading]): string | undefined =>
+      r[0].value !== null && r[1].value !== null ? shared : r[0].value === null && r[1].value === null ? "no Traefik traffic for this service name" : `no Traefik traffic ${r[0].value === null ? "before" : "after"} the deploy`;
+    // The rollout's own containers only fall in the after window when the instant is not past its start.
+    const rolloutInAfter = swarmAt >= instant && swarmAt < after.to.getTime();
     const taskCount = (w: TimeWindow): Reading => ({ value: tasks.note ? null : tasks.list.filter((t) => inside(t.at, w)).length });
     const latestError = tasks.list.filter((t) => inside(t.at, after) && t.error).sort((a, b) => b.at - a.at)[0]?.error;
     const sampled = "groups" in patterns && patterns.groups.some((gs) => gs.reduce((n, g) => n + g.count, 0) >= SAMPLE_LINES);
@@ -169,9 +180,9 @@ export const opsDeployImpact = defineTool({
 
     const metrics: Metric[] = [
       metric("error_logs", "lines", errors[0], errors[1], patternNote),
-      metric("traefik_5xx", "%", rate[0], rate[1], rate[0].value === null || rate[1].value === null ? noTraffic : shared),
-      metric("traefik_p95_latency", "ms", latency[0], latency[1], latency[0].value === null || latency[1].value === null ? noTraffic : shared),
-      metric("container_starts", "count", starts[0], starts[1], "after includes the rollout's own containers"),
+      metric("traefik_5xx", "%", rate[0], rate[1], traffic(rate)),
+      metric("traefik_p95_latency", "ms", latency[0], latency[1], traffic(latency)),
+      metric("container_starts", "count", starts[0], starts[1], rolloutInAfter ? "after includes the rollout's own containers" : undefined),
       metric("swarm_failed_tasks", "count", taskCount(before), taskCount(after), tasks.note ?? "Swarm keeps only a few past tasks per slot", latestError ? `latest after: ${latestError.slice(0, 120)}` : undefined),
     ];
     const newPatterns: Item[] =
@@ -201,6 +212,7 @@ export const opsDeployImpact = defineTool({
     ].filter((p): p is string => p !== undefined);
     const notes = [
       partial ? `after-window partial: ${Math.round(span / MINUTE_MS)} of ${Math.round(length / MINUTE_MS)} min` : undefined,
+      movedToStart ? `ts inside the rollout: using its start ${new Date(instant).toISOString().slice(11, 19)}Z` : undefined,
       rolledBack ? `Swarm rolled back to ${service.image.tag ?? "the previous image"}` : undefined,
     ].filter((n): n is string => n !== undefined);
     const lead = `${args.service}${version ? ` ${version}` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}`;

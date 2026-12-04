@@ -210,3 +210,17 @@ test("deployments of a stack without an image build (branch ref) are deploys, no
   assert.deepEqual([g.kind, g.ref, g.tag], ["deploy", "master", "v1.4.0"]);
   assert.match(textOf(r), /\[github #30 deploy v1\.4\.0 /);
 });
+
+test("each update carries started_at, the start of the rollout, next to at", async () => {
+  const withStart = () =>
+    stubSource({
+      listServices: async () => [service("x_web", "v2", "2026-06-01T11:30:00.000Z", "x")],
+      serviceUpdateHistory: async () => ({ service: "x_web", created_at: "", updated_at: "2026-06-01T11:30:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T11:27:00.000Z", completed_at: "2026-06-01T11:30:00.000Z" }, image: { name: "x", tag: "v2" }, previous_image: { name: "x", tag: "v1" } }),
+    });
+  const { call } = await connect([opsRecentDeploys], { cluster: withStart });
+  const r = await call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.deepEqual([item!.at, item!.started_at], ["2026-06-01T11:30:00.000Z", "2026-06-01T11:27:00.000Z"]);
+  const withoutStatus = await run(undefined);
+  assert.equal((withoutStatus.structuredContent?.items as Item[])[0]!.started_at, undefined);
+});

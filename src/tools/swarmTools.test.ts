@@ -131,6 +131,7 @@ test("ops_recent_deploys lists updates in the window, newest first, with before/
     service: "shop_web",
     stack: "shop",
     at: "2026-06-01T11:42:10.552Z",
+    started_at: "2026-06-01T11:40:02.001Z",
     state: "rollback_completed",
     message: "rollback completed; password=[REDACTED]",
     image: "ghcr.io/barlito/shop:1.4.2",

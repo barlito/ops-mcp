@@ -188,9 +188,9 @@ export const opsDeployImpact = defineTool({
     const newPatterns: Item[] =
       "groups" in patterns
         ? (() => {
-            const known = new Set(patterns.groups[0].map((g) => g.pattern));
+            const known = new Set(patterns.groups[0].map((g) => g.key));
             return patterns.groups[1]
-              .filter((g) => !known.has(g.pattern) && g.count >= MIN_PATTERN_COUNT)
+              .filter((g) => !known.has(g.key) && g.count >= MIN_PATTERN_COUNT)
               .sort((a, b) => b.count - a.count)
               .slice(0, TOP_PATTERNS)
               .map((g) => ({ kind: "pattern", level: g.level, pattern: g.pattern, count: g.count, example: g.example }));

@@ -106,3 +106,56 @@ test("groupPatterns keeps the cause at the end of a long line in the pattern and
   assert.ok(g!.pattern.length <= 160 && g!.pattern.endsWith("no space left on device"));
   assert.ok(g!.example.length <= 160 && g!.example.endsWith("no space left on device"));
 });
+
+test("a secret straddling the 4000 character redaction bound never reaches a pattern or an example", () => {
+  const secrets: Array<[string, string, string]> = [
+    ["github token", `token ghp_${"a1b2".repeat(9)} end`, "ghp_a"],
+    ["dsn", "dsn postgres://app:hunter2pass@db:5432/app end", "hunter2"],
+    ["json password", '{"user":"bob","password":"hunter2pass","x":1}', "hunter2"],
+    ["jwt", "auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end", "eyJhbGci"],
+  ];
+  for (const [name, secret, marker] of secrets) {
+    for (let offset = 3400; offset <= 4200; offset += 1) {
+      const filler = "word ".repeat(Math.ceil(offset / 5)).slice(0, offset);
+      const entry: LogEntry = { ns: 1n, server: "s", service: "x", level: "error", line: `${filler}${secret} ${"tail ".repeat(100)}` };
+      const [g] = groupPatterns([entry], 4000);
+      assert.ok(!g!.pattern.includes(marker) && !g!.example.includes(marker), `${name} at ${offset}`);
+    }
+  }
+});
+
+test("an oversized line without any space shows no part of itself", () => {
+  const [g] = groupPatterns([{ ns: 1n, server: "s", service: "x", level: "error", line: `${"y".repeat(4100)}ghp_${"a1b2".repeat(9)}` }]);
+  assert.ok(!g!.example.includes("ghp_a") && !g!.pattern.includes("ghp_a"));
+});
+
+test("grouping uses the full fingerprint: lines differing only after the display cut stay apart", () => {
+  const e = (ns: bigint, cause: string): LogEntry => ({ ns, server: "s", service: "x", level: "error", line: `${"context ".repeat(40)}failed: ${cause}` });
+  const groups = groupPatterns([e(1n, "disk full"), e(2n, "disk full"), e(3n, "permission denied")]);
+  assert.equal(groups.length, 2);
+  assert.ok(groups.every((g) => g.key.length > g.pattern.length));
+});
+
+test("quoted values with spaces do not shift the pairing of later quotes", () => {
+  assert.equal(fingerprint('name="John Smith","id":"7","note":"a b"'), 'name="John Smith","<str>":"<str>","<str>":"a b"');
+  assert.equal(fingerprint('a "x y","z" b'), 'a "x y","<str>" b');
+});
+
+test("only random-looking path segments become ids", () => {
+  const f = (p: string) => fingerprint(`GET ${p} HTTP/1.1`);
+  assert.match(f("/u/01ARZ3NDEKTSV4RRFFQ69G5FAV/x"), /\/<id>\/x/);
+  assert.match(f("/s/aZ3kQ9xLmN2pR7vT5wYb"), /\/<id>/);
+  for (const keep of ["/static/application-bundle-2026-06-01.min.js", "/assets/app.9f8e7d6c5b4a.js", "/docs/getting-started-with-the-api-v2", "/api/versions/ABCDEFGHIJKLMNOPQRST"]) assert.ok(!f(keep).includes("<id>"), keep);
+});
+
+test("composed durations, uppercase units, Zulu clock times and null-safe calls", () => {
+  assert.equal(fingerprint("took 1m30s and 1h2m3.5s"), "took <dur> and <dur>");
+  assert.equal(fingerprint("max 512M, took 5min"), "max <n>M, took <dur>");
+  assert.equal(fingerprint("at 11:12:13Z done"), "at <time> done");
+  assert.equal(fingerprint("call $user?->getName() failed"), "call $user?->getName() failed");
+});
+
+test("shorten does not split surrogate pairs", () => {
+  const text = "😀".repeat(200);
+  for (const max of [20, 21, 33, 100]) assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(shorten(text, max)), `max ${max}`);
+});

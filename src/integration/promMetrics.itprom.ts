@@ -1,5 +1,6 @@
 // Runs against the real Prometheus of integration/metrics (see `make test.integration-metrics`).
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { PromClient } from "../metrics/PromClient";
 import { alertsSection } from "../overview/alertsSection";
@@ -64,6 +65,41 @@ test("a counter that returns after a scrape gap is not a new series: 50 000 is n
   const { call } = await connect(tools, { prom, now });
   const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "gappy", since: "30m" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
   near(m.get("traefik_requests_total")?.last, 3, 1, "increase of the returning counter");
+});
+
+test("series from before the label change (no server label) never add to the totals of the new ones", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "legacy", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  // The labelled series grows 0.1 per second for 40 minutes: 240, not the 360+ of both shapes together.
+  near(m.get("traefik_requests_total")?.last, 240, 30, "requests of the labelled series only");
+});
+
+test("the start of the data is found to the minute on a 7 d window", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const summary = (await call("ops_host_metrics", { server: "ovh-prod-1", since: "7d" })).structuredContent?.summary as string;
+  const from = /metrics only from (\S+)Z/.exec(summary)![1]!;
+  // The generated data starts 6.5 h before now.
+  const expected = Date.now() - 6.5 * 3600_000;
+  assert.ok(Math.abs(Date.parse(`${from}:00Z`) - expected) < 3 * 60_000, `${from} vs ${new Date(expected).toISOString()}`);
+});
+
+test("a sparse counter that first appears inside the window is totalled without extrapolation: exactly last minus first", async () => {
+  const { call } = await connect(tools, { prom, now });
+  const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "extrap", since: "1h" })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+  const total = m.get("traefik_requests_total")?.last as number;
+  // Samples every 5 minutes from 53 minutes ago: the counter went up by one every 3 minutes, so last - first is an integer of the series.
+  assert.equal(total, Math.round(total), `${total} is a plain difference, not an extrapolated figure`);
+  assert.ok(total >= 14 && total <= 17, `${total}`);
+});
+
+test("relabelled series carrying old cumulative values are not new series: carapp at the label change totals 15, whatever the window start", async () => {
+  const T0 = Number(readFileSync("integration/metrics/work/data.om.t0", "utf8"));
+  const { call } = await connect(tools, { prom, now });
+  for (const since of [new Date((T0 - 390) * 1000).toISOString(), new Date((T0 + 480) * 1000).toISOString(), new Date((T0 - 3600) * 1000).toISOString()]) {
+    const m = new Map(((await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since })).structuredContent?.items as Item[]).map((i) => [i.metric, i]));
+    const expected = since === new Date((T0 + 480) * 1000).toISOString() ? 14 : 15;
+    near(m.get("traefik_requests_total")?.last, expected, 1.2, `requests since ${since}`);
+  }
 });
 
 test("a restart that creates a new series counts as one start", async () => {

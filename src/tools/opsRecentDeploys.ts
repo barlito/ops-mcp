@@ -20,6 +20,8 @@ const ItemSchema = z.object({
   image: z.string().optional(),
   previous_image: z.string().optional(),
   failed_image: z.string().optional(),
+  // Swarm ran a real update (state present) but the image is the same: redeployed, same version.
+  same_version: z.literal(true).optional(),
   github: DeployLinkSchema.optional(),
   github_only: z.literal(true).optional(),
   // The repository is the stack name, not a label or registry entry.
@@ -52,7 +54,6 @@ interface Looked {
   repo?: string;
   facts: Omit<SwarmFacts, "at">;
   start: number;
-  reachedTags: string[];
 }
 
 const gh = (d: Item["github"]): string => (d ? ` [github #${d.deployment_id} ${d.kind} ${d.tag ?? d.ref ?? "?"} ${d.sha} ${d.status}${d.creator ? ` by ${d.creator}` : ""}${d.run_url ? ` ${d.run_url}` : ""}]` : "");
@@ -60,10 +61,10 @@ const gh = (d: Item["github"]): string => (d ? ` [github #${d.deployment_id} ${d
 export const opsRecentDeploys = defineTool({
   name: "ops_recent_deploys",
   description:
-    "List the services updated in the window (newest first) with `at` (when Swarm last touched the service, the end of the rollout), `started_at` (start of the rollout: pass it as ts to ops_deploy_impact) and their update state (completed, rollback_completed, paused), message, and the image before and after. Use it to answer 'what changed recently' when something started failing. Swarm keeps only the last update of each service. A worker whose previous_image equals its image was touched by a stack deploy of the same version, not redeployed with a new one. Updates that changed nothing (same image and no update state, or a rollout that completed before the window and was only touched by Swarm since) are hidden and counted in the summary unless they match a GitHub deployment; include_unchanged=true lists them. A rollout that completed inside the window is listed with at = its completion even if Swarm touched the service later. Updates beyond limit are only counted: narrow since/until to see them. After an automatic rollback Swarm restores the old spec and forgets the failed one: image is then the restored version and failed_image the version that failed, taken from recent failed tasks. previous_image is the image before the update otherwise (also after a manual rollback). When GitHub Deployments are configured, each update carries the matching production deployment in `github` (deployment_id for ops_deploy_impact, tag, short sha, status, run_url, creator; kind rollback when it was a swarm-rollback run (a branch ref in a repo that also deploys tags); a deployment from a branch carries ref and the running image tag, since its tag comes from Swarm), and production deployments of the window with no matching current Swarm update are listed after the Swarm updates (at most 20, the summary counts the others) with github_only, `repo` and no image or service: Swarm keeps only the last update of a service, so an older successful deploy also appears there; look at the status (failure or error means the deploy itself failed, possibly before reaching Swarm).",
+    "List the services updated in the window (newest first) with `at` (when Swarm last touched the service, the end of the rollout), `started_at` (start of the rollout: pass it as ts to ops_deploy_impact) and their update state (completed, rollback_completed, paused), message, and the image before and after. Use it to answer 'what changed recently' when something started failing. Swarm keeps only the last update of each service. A service whose previous_image equals its image was touched by a stack deploy of the same version: with an update state it is shown as same_version (redeployed, same version), without one it is hidden as unchanged. Updates that changed nothing (same image and no update state, or a rollout that completed before the window and was only touched by Swarm since) are hidden and counted in the summary unless they match a GitHub deployment; include_unchanged=true lists them. A rollout that completed inside the window is listed with at = its completion even if Swarm touched the service later. Updates beyond limit are only counted: narrow since/until to see them. After an automatic rollback Swarm restores the old spec and forgets the failed one: image is then the restored version and failed_image the version that failed, taken from recent failed tasks. previous_image is the image before the update otherwise (also after a manual rollback). When GitHub Deployments are configured, each update carries the matching production deployment in `github` (deployment_id for ops_deploy_impact, tag, short sha, status, run_url, creator; kind rollback when it was a swarm-rollback run (a branch ref in a repo that also deploys tags); a deployment from a branch carries ref and the running image tag, since its tag comes from Swarm), and production deployments of the window with no current Swarm update in the window are listed after the Swarm updates (at most 20, the summary counts the others) with github_only, `repo` and no image or service: Swarm keeps only the last update of a service, so an older successful deploy also appears there; look at the status (failure or error means the deploy itself failed, possibly before reaching Swarm).",
   inputSchema: z.object({ server: scopeShape.server, since: scopeShape.since, until: scopeShape.until, limit: limitParam(20, 50), include_unchanged: z.boolean().default(false).describe("Also list updates whose image did not change and that carry no update state (hidden and counted in the summary by default).") }),
   outputSchema: envelopeSchema(ItemSchema),
-  formatItem: (d: Item) => `${d.at}${d.started_at ? ` (started ${d.started_at})` : ""} ${d.server} ${d.service ?? d.repo} ${d.previous_image ? `${d.previous_image} -> ` : ""}${d.image ?? "(no matching current Swarm update)"}${d.state ? ` ${d.state}` : ""}${d.failed_image ? ` (failed: ${d.failed_image})` : ""}${d.message ? ` "${d.message}"` : ""}${gh(d.github)}`,
+  formatItem: (d: Item) => `${d.at}${d.started_at ? ` (started ${d.started_at})` : ""} ${d.server} ${d.service ?? d.repo} ${d.previous_image ? `${d.previous_image} -> ` : ""}${d.image ?? "(no matching current Swarm update)"}${d.state ? ` ${d.state}` : ""}${d.failed_image ? ` (failed: ${d.failed_image})` : ""}${d.same_version ? " (redeployed, same version)" : ""}${d.message ? ` "${d.message}"` : ""}${gh(d.github)}`,
   async handler(args, ctx) {
     const window = resolveWindow(args, ctx.now());
     const { ok, failed } = await fanOut(ctx, resolveServers(ctx.registry, args.server), (source) => source.listServices({}, { signal: ctx.signal }));
@@ -90,17 +91,16 @@ export const opsRecentDeploys = defineTool({
         image: imageLabel(update.image),
         ...(update.previous_image ? { previous_image: imageLabel(update.previous_image) } : {}),
         ...(update.failed_image ? { failed_image: imageLabel(update.failed_image) } : {}),
+        ...(status && update.previous_image && imageLabel(update.previous_image) === imageLabel(update.image) ? { same_version: true as const } : {}),
       };
-      const tag = (t?: string): string[] => (t ? [t] : []);
       const facts = {
         images: [update.image, ...(update.failed_image ? [update.failed_image] : [])],
         changed: update.previous_image === undefined || JSON.stringify(update.previous_image) !== JSON.stringify(update.image),
         hasState: status !== undefined,
       };
       const repo = resolveRepo(service, ctx.registry);
-      const reachedImages = [...facts.images, ...(update.previous_image ? [update.previous_image] : [])].filter((i) => repo !== undefined && ownsImage(i.name, repo, ctx.github?.owner));
       const unchanged = untouched || (!status && update.previous_image !== undefined && JSON.stringify(update.previous_image) === JSON.stringify(update.image));
-      return { item, server, service, unchanged, start: untouched ? completed! : timeOf(item.started_at ?? item.at), facts, repo, reachedTags: reachedImages.flatMap((i) => tag(i.tag)) };
+      return { item, server, service, unchanged, start: untouched ? completed! : timeOf(item.started_at ?? item.at), facts, repo, };
     };
     // Looks the candidates up newest first in batches (up to MAX_LOOKUPS), stopping when a whole batch fails.
     const looked: Looked[] = [];
@@ -122,7 +122,8 @@ export const opsRecentDeploys = defineTool({
     const notLooked = candidates.length - attempted;
     // The real instant of an update is its `at`, not Swarm's updated_at (a later touch moves that one).
     const lookedAll = [...looked];
-    looked.splice(0, looked.length, ...looked.filter((l) => inWindow(l.item.at)));
+    // A rollout that started inside the window belongs to it even when it ended after `until`.
+    looked.splice(0, looked.length, ...looked.filter((l) => inWindow(l.item.at) || (l.item.started_at !== undefined && inWindow(l.item.started_at))));
     const updateCount = looked.length + lookupFailures + notLooked;
     const keyOf = (i: { server: string; service?: string }): string => `${i.server}/${i.service}`;
     const links = new Map<string, NonNullable<Item["github"]>>();
@@ -160,31 +161,28 @@ export const opsRecentDeploys = defineTool({
       });
       githubNote = `${errors.size ? `; GitHub unavailable (${[...errors].join(", ")})` : ""}${skipped > 0 ? `; ${skipped} repositories not queried (limit ${MAX_REPOS})` : ""}`;
 
-      // Matching runs once over every candidate of the window (looked up or not), hidden ones included, so a deployment is
-      // either linked to an update or listed alone, never both.
-      const reached = new Map<string, Set<string>>();
-      const markReached = (repo: string | undefined, tags: string[]): void => {
-        if (repo === undefined) return;
-        const set = reached.get(repo) ?? new Set<string>();
-        for (const t of tags) set.add(bareTag(t));
-        reached.set(repo, set);
-      };
-      const byKey = new Map(lookedAll.map((l) => [`${l.server.slug}/${l.service.name}`, l]));
-      for (const { server, service: s } of candidates) {
-        const l = byKey.get(`${server.slug}/${s.name}`);
-        const repo = l ? l.repo : resolveRepo(s, ctx.registry);
-        markReached(repo, l ? l.reachedTags : s.image.tag && repo !== undefined && ownsImage(s.image.name, repo, ctx.github.owner) ? [s.image.tag] : []);
-        // An update that was not looked up has no start, image history or state to judge by: it is never linked.
-        const d = !l || repo === undefined ? undefined : matchDeployment({ at: l.start, ...l.facts }, byRepo.get(repo) ?? [], repo, ctx.github.owner);
+      // Matching runs once over the updates of the window (hidden ones included), so a deployment is either linked to an
+      // update or listed alone, never both. An update outside the window claims nothing, and a tag an update used to run
+      // (previous_image) suppresses nothing: that earlier update is not known to be in the window.
+      for (const l of looked) {
+        const d = l.repo === undefined ? undefined : matchDeployment({ at: l.start, ...l.facts }, byRepo.get(l.repo) ?? [], l.repo, ctx.github.owner);
         if (!d) continue;
         matched.add(d.id);
-        links.set(`${server.slug}/${s.name}`, linkOf(d, s.image.tag));
-        if (repo !== undefined && repos.get(repo)?.guess) guessedRepos.add(`${server.slug}/${s.name}`);
+        links.set(keyOf(l.item), linkOf(d, l.service.image.tag));
+        if (repos.get(l.repo!)?.guess) guessedRepos.add(keyOf(l.item));
+      }
+      // A tag that is the CURRENT image tag of an update of the window that no deployment claimed (a slow build: the deployment
+      // was created long before the rollout) is not absent from Swarm. Never a previous_image tag, and never a tag whose update is
+      // already linked to a deployment (an older redeploy of the same tag is superseded and stays listed).
+      const running = new Map<string, Set<string>>();
+      for (const l of looked) {
+        if (l.repo === undefined || links.has(keyOf(l.item)) || !l.service.image.tag || !ownsImage(l.service.image.name, l.repo, ctx.github.owner)) continue;
+        running.set(l.repo, (running.get(l.repo) ?? new Set<string>()).add(bareTag(l.service.image.tag)));
       }
       const listed: Item[] = [];
       for (const [repo, deployments] of byRepo) {
         for (const d of deployments) {
-          if (matched.has(d.id) || !inWindow(d.created_at) || (isTagRef(d.ref) && reached.get(repo)?.has(bareTag(d.ref)))) continue;
+          if (matched.has(d.id) || !inWindow(d.created_at) || (isTagRef(d.ref) && running.get(repo)?.has(bareTag(d.ref)))) continue;
           const { server, stack } = repos.get(repo)!;
           listed.push({ server, repo, ...(stack === undefined ? {} : { stack }), at: d.created_at, github: linkOf(d), github_only: true, ...(repos.get(repo)!.guess ? { repo_guess: true as const } : {}) });
         }
@@ -211,7 +209,7 @@ export const opsRecentDeploys = defineTool({
       notLooked ? `${notLooked} updates not looked up (max ${MAX_LOOKUPS}), use server= or since` : "",
     ].filter(Boolean);
     return {
-      summary: `${updateCount} service update${updateCount === 1 ? "" : "s"} in the window${hidden ? ` (${hidden} unchanged hidden: same image or only touched)` : ""}${cut.length ? `; ${cut.join("; ")}` : ""}${githubOnly.length ? `, ${githubOnly.length} GitHub deployment${githubOnly.length === 1 ? "" : "s"} without a matching Swarm update${failedDeploys ? ` (${failedDeploys} failed)` : ""}${omittedGithub ? `, ${omittedGithub} more not listed` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed${stopped ? ", stopped" : ""}` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
+      summary: `${updateCount} service update${updateCount === 1 ? "" : "s"} in the window${hidden ? ` (${hidden} unchanged hidden: same image or only touched)` : ""}${cut.length ? `; ${cut.join("; ")}` : ""}${githubOnly.length ? `, ${githubOnly.length} GitHub deployment${githubOnly.length === 1 ? "" : "s"} with no current Swarm update in the window (Swarm keeps only the last update)${failedDeploys ? ` (${failedDeploys} failed)` : ""}${omittedGithub ? `, ${omittedGithub} more not listed` : ""}` : ""}${failureNote(failed)}${lookupFailures ? `; ${lookupFailures} lookup${lookupFailures === 1 ? "" : "s"} failed${stopped ? ", stopped" : ""}` : ""}${ctx.github ? githubNote : "; GitHub not configured"}`,
       items: [...swarm, ...githubOnly],
       truncated: overLimit > 0 || notLooked > 0 || omittedGithub > 0,
       window,

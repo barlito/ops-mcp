@@ -70,3 +70,31 @@ test("a window the data does not cover is summarised on the covered part, with t
   const empty = (r.structuredContent?.items as Array<{ metric: string; note?: string }>).find((i) => i.metric === "cpu")!;
   assert.match(empty.note!, /metrics only from/);
 });
+
+test("the first sample is found precisely, not on the coarse grid, and a short peak comes from a fine subquery", async () => {
+  const end = 1780315200;
+  const first = end - 7 * 3600 + 20;
+  const asked: Array<[string, number]> = [];
+  const peakQueries: string[] = [];
+  const { call } = await connect([opsHostMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({
+      queryRange: async (q, w, step) => {
+        asked.push([q, step]);
+        if (!q.startsWith("count(")) return q.includes("node_cpu") ? [{ labels: { host_name: "h1" }, points: [[end - 600, 25], [end, 26]] as Array<[number, number]> }] : [];
+        // The coarse grid (10 260 s) sees the series at its first grid point; the 60 s grid finds the real start.
+        return step === 60 ? [{ labels: {}, points: [[first, 1]] as Array<[number, number]> }] : [{ labels: {}, points: [[first + 8000, 1]] as Array<[number, number]> }];
+      },
+      query: async (q) => (peakQueries.push(q), q.startsWith("max_over_time((100 * (1 - avg") ? [{ labels: { host_name: "h1" }, value: 75 }] : []),
+    }),
+  });
+  const r = await call("ops_host_metrics", { server: "ovh-prod-1", since: "7d" });
+  assert.match(r.structuredContent?.summary as string, /; metrics only from 2026-06-01T05:00Z$/);
+  assert.ok(asked.some(([q, step]) => q.startsWith("count(") && step === 60));
+  const cpu = (r.structuredContent?.items as Array<{ metric: string; max: number | null }>).find((i) => i.metric === "cpu")!;
+  assert.equal(cpu.max, 75);
+  // The peak is a rate over a fine range (60 s), not over the 135 s of the coarse grid.
+  const peak = peakQueries.find((q) => q.startsWith("max_over_time((100 * (1 - avg"))!;
+  assert.match(peak, /\[60s\]\)\)\)\)\[\d+s:60s\]\)$/);
+  assert.ok(!peak.includes("[135s]"));
+});

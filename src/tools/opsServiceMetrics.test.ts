@@ -196,7 +196,7 @@ test("rate ranges span four scrapes of the real interval (30 s here, so 120 s), 
     prom: fakeProm({
       queryRange: async (q) => (seen.push(q), []),
       // 10 samples in 5 minutes: a 30 s scrape interval; the totals answer 2.
-      query: async (q) => (seen.push(q), q.includes("count_over_time") ? [{ labels: {}, value: 10 }] : q.includes("increase(") && !q.includes("5..") ? [{ labels: {}, value: 2.0000001 }] : []),
+      query: async (q) => (seen.push(q), q.includes("count_over_time") ? [{ labels: {}, value: 10 }] : q.includes("last_over_time(") && !q.includes("5..") ? [{ labels: {}, value: 2.0000001 }] : []),
     }),
   });
   const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "5m" });
@@ -204,7 +204,7 @@ test("rate ranges span four scrapes of the real interval (30 s here, so 120 s), 
   assert.ok(rates.length > 0 && rates.every((q) => q.includes("[120s]")), rates.join("\n"));
   const items = r.structuredContent?.items as Array<{ metric: string; last: number | null }>;
   assert.equal(items.find((i) => i.metric === "traefik_requests_total")!.last, 2);
-  assert.ok(seen.some((q) => q.startsWith("(((sum(increase(traefik_service_requests_total{") && q.includes("[300s]") && q.includes("unless ignoring(__name__) last_over_time(")));
+  assert.ok(seen.some((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{") && q.includes("[300s]") && q.includes("resets(") && q.includes("increase(") && q.includes("unless ignoring(__name__) last_over_time(")));
 });
 
 test("when the scrape interval cannot be read, rates use four 15 s scrapes", async () => {
@@ -242,10 +242,54 @@ test("a failed coverage probe is never taken as covered: the notes say coverage 
   assert.ok(items.filter((i) => i.last === null).every((i) => /coverage unknown/.test(i.note ?? "") && !/no Traefik traffic|no data/.test(i.note ?? "")));
 });
 
-test("a series counts as born only when it was not seen for a long lookback and starts small", async () => {
+test("a series counts as born only when it was not seen for a long lookback, nor in the first two scrapes of the window, and starts small", async () => {
   const seen: string[] = [];
   const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
   await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "30m" });
-  const total = seen.find((q) => q.startsWith("(((sum(increase(traefik_service_requests_total{"))!;
+  const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
   assert.match(total, /\(min_over_time\(.*?\[1800s\]\) <= 10\) unless ignoring\(__name__\) last_over_time\(.*?\[21600s\] offset 1800s\)/);
+});
+
+test("a p95 at the last finite bucket is flagged as a lower bound, scoped to its points", async () => {
+  const end = 1780315200;
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("histogram_quantile") ? [{ labels: {}, points: [[end - 120, 0.4], [end - 60, 5], [end, 5]] as Array<[number, number]> }] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "1h" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "traefik_p95_latency")!.note!, /2 of 3 points at or above 5 s \(last histogram bucket, assuming Traefik default buckets\): lower bounds/);
+});
+
+test("no memory limit set is kept next to the partial-coverage note", async () => {
+  const end = 1780315200;
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({ queryRange: async (q) => (q.startsWith("count(") ? [{ labels: {}, points: [[end - 3600, 1]] as Array<[number, number]> }] : []) }),
+  });
+  const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "7d" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
+  assert.match(items.find((i) => i.metric === "memory_of_limit")!.note!, /^no memory limit set; metrics only from/);
+});
+
+test("window totals are last minus first per series without resets, increase() only for series that reset", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsServiceMetrics], { prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
+  await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "30m" });
+  const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
+  assert.match(total, /last_over_time\(.*?\[1800s\]\) - min_over_time\(.*?\[1800s\]\)\) and \(resets\(.*?\[1800s\]\) == 0\)\) or \(increase\(.*?\[1800s\]\) and \(resets\(.*?\[1800s\]\) > 0\)\)/);
+});
+
+test("totals start at the coverage start of the service's own Traefik series, with no tolerance", async () => {
+  const end = 1780315200;
+  const seen: string[] = [];
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({
+      // The service's Traefik series start 600 s into a 1 h window: within the two-step tolerance of the coarse grid (150 s).
+      queryRange: async (q) => (q.startsWith("count(traefik_service_requests_total") ? [{ labels: {}, points: [[end - 3000, 1]] as Array<[number, number]> }] : []),
+      query: async (q) => (seen.push(q), []),
+    }),
+  });
+  await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "1h" });
+  const total = seen.find((q) => q.startsWith("(((sum(((last_over_time(traefik_service_requests_total{"))!;
+  assert.match(total, /last_over_time\(.*?\[3000s\]\) - min_over_time/);
 });

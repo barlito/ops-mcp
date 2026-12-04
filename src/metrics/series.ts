@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { TimeWindow } from "../tools/contract";
 import { ToolError } from "../tools/contract";
-import type { PromApi, PromSeries } from "./PromClient";
+import type { PromApi, PromSample, PromSeries } from "./PromClient";
 
 export const MAX_POINTS = 60;
 export const SPARKLINE_POINTS = 30;
@@ -97,11 +97,22 @@ export interface Floor {
   label: string;
 }
 
-export function metricItem(metric: string, unit: string, series: PromSeries | undefined, emptyNote = NO_DATA, fresh?: Freshness, floor?: Floor): MetricItem {
+// Bounds of a histogram quantile: points at the first bucket are upper bounds, points at the last finite bucket lower bounds.
+export interface Bounds {
+  floor?: Floor;
+  ceil?: Floor;
+}
+
+export function metricItem(metric: string, unit: string, series: PromSeries | undefined, emptyNote = NO_DATA, fresh?: Freshness, bounds: Bounds = {}): MetricItem {
+  const { floor, ceil } = bounds;
   const values = series?.points.map(([, v]) => v) ?? [];
   if (values.length === 0) return { metric, unit, ...stats(values), points: [], sparkline: "", note: emptyNote };
   const clamped = floor ? values.filter((v) => v <= floor.value) : [];
-  const floorNote = clamped.length > 0 ? `${clamped.length} of ${values.length} points ${floor!.label}: upper bounds, so the avg is one too` : undefined;
+  const topped = ceil ? values.filter((v) => v >= ceil.value) : [];
+  const floorNote = [
+    clamped.length > 0 ? `${clamped.length} of ${values.length} points ${floor!.label}: upper bounds, so the avg is one too` : "",
+    topped.length > 0 ? `${topped.length} of ${values.length} points ${ceil!.label}: lower bounds` : "",
+  ].filter(Boolean).join("; ") || undefined;
   const shown = downsample(values, SPARKLINE_POINTS).map(sig);
   const lag = fresh === undefined ? 0 : fresh.end - series!.points[series!.points.length - 1]![0];
   const staleNote = fresh !== undefined && lag > fresh.tolerance ? `last sample is ${age(lag)} older than the end of the window` : undefined;
@@ -125,10 +136,19 @@ export interface Coverage {
   unknown: boolean;
 }
 
+const FINE_STEP_SECONDS = 60;
+
+// The coarse grid only says the series exists by then: a second query at 60 s over the step before it finds the first sample.
 export async function coverageStart(prom: PromApi, promql: string, window: TimeWindow, step: number, signal?: AbortSignal): Promise<Coverage> {
   try {
-    const first = (await prom.queryRange(promql, window, step, { signal }))[0]?.points[0]?.[0];
-    return { ...(first === undefined ? {} : { start: new Date(first * 1000) }), unknown: false };
+    const coarse = (await prom.queryRange(promql, window, step, { signal }))[0]?.points[0]?.[0];
+    if (coarse === undefined) return { unknown: false };
+    let first = coarse;
+    if (step > FINE_STEP_SECONDS && coarse * 1000 > window.from.getTime()) {
+      const from = new Date(Math.max(window.from.getTime(), (coarse - step) * 1000));
+      first = (await prom.queryRange(promql, { from, to: new Date(coarse * 1000) }, FINE_STEP_SECONDS, { signal }))[0]?.points[0]?.[0] ?? coarse;
+    }
+    return { start: new Date(first * 1000), unknown: false };
   } catch (err) {
     if (err instanceof ToolError && err.code === "cancelled") throw err;
     return { unknown: true };
@@ -160,4 +180,26 @@ export async function scrapeSeconds(prom: PromApi, selector: string, at: Date, s
     if (err instanceof ToolError && err.code === "cancelled") throw err;
     return DEFAULT_SCRAPE_SECONDS;
   }
+}
+
+// Resolution of the peak subquery: fine enough for a short peak, bounded to 2000 points per window.
+export function fineStep(window: TimeWindow): number {
+  const span = Math.round((window.to.getTime() - window.from.getTime()) / 1000);
+  return Math.max(FINE_STEP_SECONDS, Math.ceil(span / 2000 / 15) * 15);
+}
+
+// The highest value inside the window on a fine grid: the coarse step of a long window averages a short peak away. For rate
+// metrics the caller builds `promql` with a range of the fine step, not the coarse one.
+export async function peaksOf(prom: PromApi, promql: string, window: TimeWindow, signal?: AbortSignal): Promise<PromSample[]> {
+  const span = Math.round((window.to.getTime() - window.from.getTime()) / 1000);
+  try {
+    return await prom.query(`max_over_time((${promql})[${span}s:${fineStep(window)}s])`, window.to, { signal });
+  } catch (err) {
+    if (err instanceof ToolError && err.code === "cancelled") throw err;
+    return [];
+  }
+}
+
+export async function peakOf(prom: PromApi, promql: string, window: TimeWindow, signal?: AbortSignal): Promise<number | undefined> {
+  return (await peaksOf(prom, promql, window, signal))[0]?.value;
 }

@@ -72,6 +72,7 @@ test("attaches the GitHub deployment with the same tag; Swarm updates come first
     ["shop_web", undefined, 20, "rollback", false],
     ["obs_alloy", undefined, undefined, undefined, false],
     [undefined, "barlito/carapp", 11, "deploy", true],
+    [undefined, "barlito/carapp", 12, "deploy", true],
   ]);
   assert.deepEqual(items.find((i) => i.service === "carapp_php")?.github, {
     deployment_id: 10,
@@ -86,19 +87,19 @@ test("attaches the GitHub deployment with the same tag; Swarm updates come first
   const only = items[4]!;
   assert.deepEqual([only.github.tag, only.github.status, only.image, only.stack], ["v1.4.4", "failure", undefined, "carapp"]);
   assert.deepEqual(items.find((i) => i.service === "shop_web")?.github, { ...items[2]!.github, tag: "v2.0.1", ref: "main", creator: "github-actions", sha: "9fceb02", kind: "rollback" });
-  assert.equal(r.structuredContent?.summary, "4 service updates in the window, 1 GitHub deployment without a matching Swarm update (1 failed)");
+  assert.equal(r.structuredContent?.summary, "4 service updates in the window, 2 GitHub deployments with no current Swarm update in the window (Swarm keeps only the last update) (1 failed)");
   assert.match(textOf(r), /barlito\/carapp \(no matching current Swarm update\)/);
 });
 
-test("the previous image tag counts as reached Swarm: no github_only entry for it", async () => {
+test("a tag an update used to run (previous_image) does not hide its deployment: it is listed alone", async () => {
   const r = await run(github);
-  assert.ok(!(r.structuredContent?.items as Item[]).some((i) => i.github?.deployment_id === 12));
+  assert.ok((r.structuredContent?.items as Item[]).some((i) => i.github?.deployment_id === 12 && i.github_only));
 });
 
 test("github_only items never evict Swarm updates from the limit", async () => {
   const r = await run(github, { limit: 2 });
   const items = r.structuredContent?.items as Item[];
-  assert.deepEqual(items.map((i) => i.service), ["carapp_worker", "carapp_php", undefined]);
+  assert.deepEqual(items.map((i) => i.service), ["carapp_worker", "carapp_php", undefined, undefined]);
   assert.equal(r.structuredContent?.truncated, true);
 });
 
@@ -277,11 +278,10 @@ test("deployments without a Swarm update are capped at 20 with the omitted count
   const items = r.structuredContent?.items as Item[];
   const only = items.filter((i) => i.github_only);
   assert.equal(only.length, 20);
-  assert.match(r.structuredContent?.summary as string, /20 GitHub deployments without a matching Swarm update \(20 failed\), 5 more not listed/);
+  assert.match(r.structuredContent?.summary as string, /20 GitHub deployments with no current Swarm update in the window \(Swarm keeps only the last update\) \(20 failed\), 6 more not listed/);
   const linked = new Set(items.filter((i) => !i.github_only && i.github).map((i) => i.github.deployment_id));
   assert.ok(linked.has(10));
   assert.ok(only.every((i) => !linked.has(i.github.deployment_id)));
-  assert.ok(!only.some((i) => i.github.deployment_id === 12), "the previous image tag reached Swarm");
 });
 
 test("a rollout completed inside the window is shown at its completion even if Swarm touched the service later; one completed before it is hidden", async () => {
@@ -369,5 +369,72 @@ test("a full stack deploy links the app's own service only: shared images touche
   };
   const { call } = await connect([opsRecentDeploys], { cluster: source, github: gh, registry: reg, now: () => new Date("2026-12-03T15:00:00Z") });
   const items = (await call("ops_recent_deploys", { server: "ovh-prod-1", include_unchanged: true })).structuredContent?.items as Item[];
-  assert.deepEqual(items.map((i) => [i.service, i.github?.deployment_id, i.github_only ?? false]).sort(), [["ytcg_db", undefined, false], ["ytcg_php", 4, false], ["ytcg_rabbitmq", undefined, false], [undefined, 2, true]].sort());
+  assert.deepEqual(items.map((i) => [i.service, i.github?.deployment_id, i.github_only ?? false]).sort(), [["ytcg_db", undefined, false], ["ytcg_php", 4, false], ["ytcg_rabbitmq", undefined, false], [undefined, 2, true], [undefined, 3, true]].sort());
+});
+
+const day = (hhmmss: string): string => `2026-12-03T${hhmmss}Z`;
+const NOW_D = () => new Date("2026-12-03T20:00:00Z");
+
+test("real timelines: superseded and older-tag deployments of the window appear, linked or alone, never silently dropped", async () => {
+  const reg = { ...testRegistry(), stack_projects: { "ops-mcp": "barlito/ops-mcp", carapp: "barlito/carapp", youl: "barlito/youl-coin-api" } };
+  const mk = (name: string, stack: string, image: string, tag: string, updated: string, previousTag: string) => ({ s: { ...service(name, tag, updated, stack), image: { name: image, tag } }, previousTag });
+  const defs = [
+    mk("ops-mcp_ops-mcp", "ops-mcp", "barlito/ops-mcp", "v0.1.4", day("15:30:00.000"), "v0.1.3"),
+    mk("carapp_php", "carapp", "barlito/carapp", "v0.7.4", day("19:00:00.000"), "v0.7.3"),
+    mk("youl_api", "youl", "barlito/youl-coin-api", "v1.0.3", day("14:26:40.000"), "v1.0.3"),
+  ];
+  const source = () =>
+    stubSource({
+      listServices: async () => defs.map((d) => d.s),
+      serviceUpdateHistory: async (id) => {
+        const d = defs.find((x) => x.s.id === id)!;
+        return { service: d.s.name, stack: d.s.stack, created_at: "", updated_at: d.s.updated_at, update_status: { state: "completed", started_at: d.s.updated_at, completed_at: d.s.updated_at }, image: d.s.image, previous_image: { ...d.s.image, tag: d.previousTag } };
+      },
+    });
+  const gh: GitHubApi = {
+    recentDeployments: async (repo) =>
+      repo === "barlito/ops-mcp"
+        ? [ghDeployment({ id: 30, ref: "v0.1.4", created_at: day("15:29:50") }), ghDeployment({ id: 31, ref: "v0.1.3", created_at: day("04:41:57") })]
+        : repo === "barlito/carapp"
+          ? [ghDeployment({ id: 40, ref: "v0.7.4", created_at: day("18:59:50") }), ghDeployment({ id: 41, ref: "v0.7.3", created_at: day("18:19:33") })]
+          : [ghDeployment({ id: 50, ref: "v1.0.3", created_at: day("14:26:30") }), ghDeployment({ id: 51, ref: "v1.0.3", created_at: day("14:16:00") }), ghDeployment({ id: 52, ref: "v1.0.3", created_at: day("14:08:00") })],
+    deployment: async () => ghDeployment({ id: 1 }),
+  };
+  const r = await (await connect([opsRecentDeploys], { cluster: source, github: gh, registry: reg, now: NOW_D })).call("ops_recent_deploys", { server: "ovh-prod-1", since: "24h" });
+  const items = r.structuredContent?.items as Item[];
+  const linked = items.filter((i) => !i.github_only).map((i) => i.github?.deployment_id).sort();
+  const alone = items.filter((i) => i.github_only).map((i) => i.github.deployment_id).sort();
+  assert.deepEqual(linked, [30, 40, 50]);
+  assert.deepEqual(alone, [31, 41, 51, 52]);
+  assert.match(r.structuredContent?.summary as string, /4 GitHub deployments with no current Swarm update in the window \(Swarm keeps only the last update\)/);
+});
+
+test("a rollout that ends after until is still the deploy of a deployment created inside the window", async () => {
+  const s = service("carapp_php", "v1.4.3", "2026-06-01T12:30:00.000Z");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: "2026-06-01T12:30:00.000Z", update_status: { state: "completed", started_at: "2026-06-01T11:00:30.000Z", completed_at: "2026-06-01T12:30:00.000Z" }, image: s.image, previous_image: { ...s.image, tag: "v1.4.2" } }) });
+  const gh: GitHubApi = { recentDeployments: async () => [ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T10:59:40Z" })], deployment: async () => ghDeployment({ id: 1 }) };
+  const r = await (await connect([opsRecentDeploys], { cluster: source, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1", since: "3h", until: "2026-06-01T12:00:00Z" });
+  const items = r.structuredContent?.items as Item[];
+  assert.deepEqual(items.map((i) => [i.service ?? "alone", i.github?.deployment_id]), [["carapp_php", 10]]);
+});
+
+test("a real update of the same version is shown as redeployed, same version", async () => {
+  const s = service("carapp_message_worker", "v1.4.3", "2026-06-01T11:45:00.000Z", "carapp");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: s.name, stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: "2026-06-01T11:44:00.000Z", completed_at: s.updated_at }, image: s.image, previous_image: s.image }) });
+  const r = await (await connect([opsRecentDeploys], { cluster: source })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+  const [item] = r.structuredContent?.items as Item[];
+  assert.equal(item!.same_version, true);
+  assert.match(textOf(r), /redeployed, same version/);
+});
+
+test("a slow build: a tag deployment created long before the rollout is not claimed absent when an unlinked update runs that tag; a previous_image tag still is", async () => {
+  const s = service("carapp_php", "v1.4.3", "2026-06-01T11:50:00.000Z");
+  const source = () => stubSource({ listServices: async () => [s], serviceUpdateHistory: async () => ({ service: "carapp_php", stack: "carapp", created_at: "", updated_at: s.updated_at, update_status: { state: "completed", started_at: "2026-06-01T11:49:00.000Z", completed_at: s.updated_at }, image: s.image, previous_image: { ...s.image, tag: "v1.4.2" } }) });
+  const gh: GitHubApi = {
+    recentDeployments: async () => [ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T10:30:00Z" }), ghDeployment({ id: 9, ref: "v1.4.2", created_at: "2026-06-01T10:00:00Z" })],
+    deployment: async () => ghDeployment({ id: 1 }),
+  };
+  const r = await (await connect([opsRecentDeploys], { cluster: source, github: gh, registry: mapped })).call("ops_recent_deploys", { server: "ovh-prod-1" , since: "3h" });
+  const items = r.structuredContent?.items as Item[];
+  assert.deepEqual(items.filter((i) => i.github_only).map((i) => i.github.deployment_id), [9]);
 });

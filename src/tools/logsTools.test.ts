@@ -116,7 +116,7 @@ test("ops_logs_summary: counts query, window caps, pattern grouping and size", a
   assert.equal(pattern.count, 30);
   assert.equal(pattern.pattern, "level=error order <n> failed for user <uuid> from <ip>");
   assert.deepEqual(out.filter((i) => i.kind === "count").map((i) => [i.level, i.count]), [["error", 30], ["warn", 4]]);
-  assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h, patterns sampled across services: newest 30 of 34 lines\)/);
+  assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h, patterns sampled across services: newest 30 of 34 lines \(newest-first sample\)\)/);
   assert.ok(Buffer.byteLength(JSON.stringify(r.structuredContent)) < 4096);
 });
 
@@ -152,6 +152,16 @@ test("ops_logs_summary shares the 5000-line budget among the busiest services, p
   assert.ok(used > 4500 && used <= 5200, `${used} lines`);
   assert.match(env(r).summary, /patterns sampled across services: newest \d+ of 23600 lines/);
   assert.ok(patterns.find((i) => i.service === "svc_big")!.count > 1000, "a share above one page is paged");
+  // `count` is the sample's own count (it ranks); the bounds and the estimate come from the exact per-service line counts.
+  const by = new Map(patterns.map((i) => [i.service as string, i]));
+  assert.equal(by.get("svc_big")!.service_lines, 20000);
+  for (const name of ["svc_big", "svc_mid", "svc_small"]) {
+    const p = by.get(name)!;
+    assert.ok(p.count <= p.estimate && p.estimate <= p.count_max, name);
+  }
+  assert.equal(by.get("svc_mid")!.count_max, 3000);
+  assert.equal(by.get("svc_mid")!.estimate, 3000);
+  assert.match(env(r).summary, /\(newest-first sample\)/);
 });
 
 test("ops_logs_summary says how many service rows and patterns are not shown", async () => {
@@ -347,4 +357,17 @@ test("the first line of a page never overflows: a budget smaller than the ellips
   const { call } = await connect([opsLogsQuery], { loki: new FakeLoki([{ ns: ns(1000), line: "é".repeat(300) }]) });
   const line = items(await call("ops_logs_query", { max_bytes: 1024 }))[0]!.line as string;
   assert.ok(Buffer.byteLength(JSON.stringify(line)) < 1024);
+});
+
+test("ops_logs_query_raw: metric points never exceed until", async () => {
+  const until = "2026-06-01T11:00:00Z";
+  const endSec = Date.parse(until) / 1000;
+  const loki = new FakeLoki(lines(1));
+  loki.queryRange = async () => ({ type: "series", series: [{ labels: { n: "a" }, points: [[endSec - 60, "1"], [endSec, "2"], [endSec + 60, "3"], [endSec + 120, "4"]] as Array<[number, string]> }] });
+  const { call } = await connect([opsLogsQueryRaw], { loki });
+  const r = await call("ops_logs_query_raw", { logql: 'sum by (n) (rate({server=~".+"}[1m]))', since: "30m", until });
+  assert.deepEqual(items(r)[0]!.points.map((p: [number, string]) => p[0]), [endSec - 60, endSec]);
+  // A series whose every point lies past `until` disappears.
+  loki.queryRange = async () => ({ type: "series", series: [{ labels: { n: "late" }, points: [[endSec + 60, "1"]] as Array<[number, string]> }] });
+  assert.equal(items(await call("ops_logs_query_raw", { logql: 'sum by (n) (rate({server=~".+"}[1m]))', since: "30m", until })).length, 0);
 });

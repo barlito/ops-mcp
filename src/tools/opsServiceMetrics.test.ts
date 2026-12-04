@@ -17,7 +17,7 @@ test("returns stats and a sparkline per metric, null with a note when a series i
   const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php" });
   assert.ok(!r.isError);
   const items = r.structuredContent?.items as Array<{ metric: string; last: number | null; max: number | null; points: number[]; sparkline: string; note?: string }>;
-  assert.deepEqual(items.map((i) => i.metric), ["cpu", "memory_working_set", "memory_of_limit", "container_starts", "network_rx", "network_tx", "traefik_requests", "traefik_5xx", "traefik_p95_latency"]);
+  assert.deepEqual(items.map((i) => i.metric), ["cpu", "memory_working_set", "memory_of_limit", "container_starts", "network_rx", "network_tx", "traefik_requests", "traefik_5xx", "traefik_p95_latency", "traefik_requests_total", "traefik_5xx_total"]);
   const cpu = items[0]!;
   assert.equal(cpu.max, 48);
   assert.equal(cpu.last, 48);
@@ -26,7 +26,7 @@ test("returns stats and a sparkline per metric, null with a note when a series i
   assert.equal(items[1]!.last, null);
   assert.match(items[1]!.note ?? "", /no data/);
   assert.equal(items[3]!.last, 2);
-  assert.equal(r.structuredContent?.summary, "carapp_php on ovh-prod-1: 2 of 9 metrics have data, step 75s");
+  assert.equal(r.structuredContent?.summary, "carapp_php on ovh-prod-1: 4 of 11 metrics have data, step 75s");
   assert.match(textOf(r), /^cpu \(cores\) [▁-█]+ min=0 max=48 avg=24 last=48$/m);
   assert.match(textOf(r), /^memory_working_set \(MiB\) min=n\/a max=n\/a avg=n\/a last=n\/a \[no data/m);
 });
@@ -40,10 +40,10 @@ test("every query is scoped by label and Traefik is matched on service and stack
     }),
   });
   await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php" });
-  assert.equal(seen.length, 10);
-  for (const q of seen.filter((q) => !q.includes("traefik"))) assert.match(q, /server="ovh-prod-1",service_name="carapp_php"/);
-  const traefik = seen.filter((q) => q.includes("traefik_service"));
-  assert.equal(traefik.length, 4);
+  assert.equal(seen.length, 14);
+  for (const q of seen.filter((q) => !q.includes("traefik") && !q.startsWith("count("))) assert.match(q, /server="ovh-prod-1",service_name="carapp_php"/);
+  const traefik = seen.filter((q) => q.includes("traefik_service") && !q.startsWith("count("));
+  assert.equal(traefik.length, 6);
   for (const q of traefik) assert.match(q, /service=~"(?:[^"\\]|\\.)*@\.\+"[,}]/, q);
 });
 
@@ -60,7 +60,7 @@ test("a service without underscore is matched on its own name and the auto-gener
 test("a note says when only the stack-level Traefik service matched", async () => {
   const withTraffic = (matched: string[]) =>
     fakeProm({
-      queryRange: async (q) => (q.includes("traefik") ? [series([1, 2, 3])] : []),
+      queryRange: async (q) => (q.includes("traefik") && !q.startsWith("count(") ? [series([1, 2, 3])] : []),
       query: async (q) => (q.startsWith("count by (service)") ? matched.map((service) => ({ labels: { service }, value: 1 })) : []),
     });
   const run = async (matched: string[]) => {
@@ -113,10 +113,10 @@ test("the declared Traefik service name is the matcher, the heuristics only when
     });
     const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" });
     assert.ok(!r.isError);
-    return seen.filter((q) => q.includes("traefik_service"));
+    return seen.filter((q) => q.includes("traefik_service") && !q.startsWith("count(server") && !q.startsWith("count(traefik"));
   };
   const declared = await seenWith(async () => ({ traefik_services: ["youlcoin", "youlcoin-api"] }));
-  assert.equal(declared.length, 4);
+  assert.equal(declared.length, 6);
   for (const q of declared) assert.ok(q.includes(String.raw`service=~"(youlcoin|youlcoin\\-api)@.+"`), q);
   for (const failing of [async () => { throw new Error("proxy down"); }, async () => ({ traefik_services: [] })]) {
     const guessed = await seenWith(failing);
@@ -126,7 +126,7 @@ test("the declared Traefik service name is the matcher, the heuristics only when
 
 test("Traefik notes name the queried services, the other services declaring them, and guessed names", async () => {
   const sum = (name: string, traefik: string[]) => ({ id: name, name, mode: "replicated", desired: 1, running: 1, image: { name: "x" }, labels: {}, traefik_services: traefik, created_at: "", updated_at: "" });
-  const prom = fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) });
+  const prom = fakeProm({ queryRange: async (q) => (q.includes("traefik") && !q.startsWith("count(") ? [series([1, 2])] : []) });
   const run = async (traefik: string[], others: string[]) => {
     const { call } = await connect([opsServiceMetrics], {
       cluster: () => stubSource({ getService: (async () => ({ ...sum("youl_coin_web", traefik), networks: [] })) as never, listServices: async () => [sum("youl_coin_web", traefik), ...others.map((o) => sum(o, traefik))] }),
@@ -146,7 +146,7 @@ test("a note says when the other services could not be listed to check name shar
   const detail = { traefik_services: ["youlcoin"], networks: [] };
   const { call } = await connect([opsServiceMetrics], {
     cluster: () => stubSource({ getService: (async () => detail) as never, listServices: async () => Promise.reject(new Error("proxy down")) }),
-    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) }),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") && !q.startsWith("count(") ? [series([1, 2])] : []) }),
   });
   const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "youl_coin_web" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
   assert.match(items.find((i) => i.metric === "traefik_requests")!.note!, /could not be checked/);
@@ -174,7 +174,7 @@ test("a service whose only Traefik service is a dummy gets no sharing note", asy
   const sum = (name: string) => ({ id: name, name, mode: "replicated", desired: 1, running: 1, image: { name: "x" }, labels: {}, traefik_services: ["dummy-svc"], created_at: "", updated_at: "" });
   const { call } = await connect([opsServiceMetrics], {
     cluster: () => stubSource({ getService: (async () => ({ ...sum("a_b"), networks: [] })) as never, listServices: async () => [sum("a_b"), sum("c_d")] }),
-    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") ? [series([1, 2])] : []) }),
+    prom: fakeProm({ queryRange: async (q) => (q.includes("traefik") && !q.startsWith("count(") ? [series([1, 2])] : []) }),
   });
   const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
   assert.equal(items.find((i) => i.metric === "traefik_requests")!.note, undefined);
@@ -188,4 +188,37 @@ test("the p95 upper-bound note also appears when only the minimum sits on the fi
   });
   const items = (await call("ops_service_metrics", { server: "ovh-prod-1", service: "a_b", since: "1h" })).structuredContent?.items as Array<{ metric: string; note?: string }>;
   assert.match(items.find((i) => i.metric === "traefik_p95_latency")!.note!, /upper bound/);
+});
+
+test("rate ranges span at least four scrapes, and the window totals sit next to the rates", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsServiceMetrics], {
+    prom: fakeProm({ queryRange: async (q) => (seen.push(q), []), query: async (q) => (seen.push(q), q.includes("increase(") && !q.includes("5..") ? [{ labels: {}, value: 2.0000001 }] : []) }),
+  });
+  const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "5m" });
+  const rates = seen.filter((q) => q.includes("rate("));
+  assert.ok(rates.length > 0 && rates.every((q) => /\[(?:6\d|[7-9]\d|\d{3,})s\]/.test(q)), rates.join("\n"));
+  const items = r.structuredContent?.items as Array<{ metric: string; last: number | null }>;
+  assert.equal(items.find((i) => i.metric === "traefik_requests_total")!.last, 2);
+  assert.ok(seen.some((q) => q.startsWith("sum(increase(traefik_service_requests_total{") && q.includes("[300s]")));
+});
+
+test("when the data starts after the window, stats use the covered part and nothing is concluded from the gap", async () => {
+  const end = 1780315200;
+  const steps: number[] = [];
+  const { call } = await connect([opsServiceMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({
+      queryRange: async (q, w, step) => {
+        if (q.startsWith("count(")) return [{ labels: {}, points: [[end - 3600, 1], [end, 1]] as Array<[number, number]> }];
+        steps.push(step);
+        return [];
+      },
+    }),
+  });
+  const r = await call("ops_service_metrics", { server: "ovh-prod-1", service: "carapp_php", since: "7d" });
+  const items = r.structuredContent?.items as Array<{ metric: string; last: number | null; note?: string }>;
+  assert.match(r.structuredContent?.summary as string, /; metrics only from 2026-06-01T11:00Z$/);
+  assert.ok(items.filter((i) => i.last === null).every((i) => /metrics only from 2026-06-01T11:00Z/.test(i.note ?? "") && !/no Traefik traffic|no data/.test(i.note ?? "")), JSON.stringify(items.map((i) => i.note)));
+  assert.ok(steps.every((s) => s === 75), `${steps}`);
 });

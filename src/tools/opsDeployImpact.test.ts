@@ -334,3 +334,25 @@ test("a p95 inside the first histogram bucket is an upper bound, and the request
   assert.match(r.structuredContent?.summary as string, /5xx .*% of 1200→1500 req, p95 <100→400 ms/);
   assert.ok(seen.some((q) => q.includes("clamp_min(histogram_quantile(0.95") && q.includes(", 0.1)")));
 });
+
+test("when the metrics start after the before-window, no traffic or starts are concluded: the notes say from when they exist", async () => {
+  const start = ts - 10 * 60_000;
+  const empty = fakeProm({
+    queryRange: async (q) => (q.startsWith("count(") ? [{ labels: {}, points: [[start / 1000, 1]] as Array<[number, number]> }] : []),
+    query: async (q, at) => (q.startsWith("count by (service)") ? [] : q.includes("container_start_time_seconds") ? [{ labels: {}, value: 0 }] : at.getTime() > ts ? [{ labels: {}, value: 5 }] : []),
+  });
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: empty });
+  const m = metrics(await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS }));
+  assert.match(m.get("traefik_5xx")!.note, /metrics only from 2026-06-01T11:20Z/);
+  assert.doesNotMatch(m.get("traefik_5xx")!.note, /no Traefik traffic/);
+  assert.match(m.get("container_starts")!.note, /metrics only from 2026-06-01T11:20Z/);
+});
+
+test("container starts are counted from the start-time values: changes plus series first seen in the window", async () => {
+  const seen: string[] = [];
+  const { call } = await connect([opsDeployImpact], { cluster: cluster(), loki: logs(OLD, AFTER), prom: fakeProm({ query: async (q) => (seen.push(q), []) }) });
+  await call("ops_deploy_impact", { server: "ovh-prod-1", service: "carapp_php", ts: TS });
+  const starts = seen.filter((q) => q.includes("container_start_time_seconds"));
+  assert.equal(starts.length, 2);
+  for (const q of starts) assert.match(q, /sum\(changes\(container_start_time_seconds\{server="ovh-prod-1",service_name="carapp_php"\}\[1800s\]\)\).*count\(min_over_time\(container_start_time_seconds\{[^}]*\}\[1800s\]\) > \d+\)/);
+});

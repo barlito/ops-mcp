@@ -41,3 +41,18 @@ test("metricItem: at most 30 points, nulls with a note when the series is missin
   assert.deepEqual(metricItem("cpu", "cores", undefined), { metric: "cpu", unit: "cores", min: null, max: null, avg: null, last: null, points: [], sparkline: "", note: NO_DATA });
   assert.equal(metricItem("x", "u", { labels: {}, points: [] }, "custom").note, "custom");
 });
+
+test("large values keep every integer digit, only decimals are rounded", () => {
+  assert.deepEqual(stats([1796358019, 1796358019.456]), { min: 1796358019, max: 1796358019.46, avg: 1796358019.23, last: 1796358019.46 });
+  assert.equal(stats([12345.678]).last, 12345.68);
+  assert.equal(stats([123.456789]).last, 123.5);
+});
+
+test("points at or below a floor are upper bounds: counted in a scoped note and left out of the average", () => {
+  const series = { labels: {}, points: [0.1, 0.1, 0.5, 0.7].map((v, i): [number, number] => [i, v]) };
+  const item = metricItem("p95", "s", series, undefined, undefined, { value: 0.1, label: "below 100 ms" });
+  assert.match(item.note!, /^2 of 4 points below 100 ms: upper bounds, avg excludes them$/);
+  assert.equal(item.avg, 0.6);
+  assert.equal(item.min, 0.1);
+  assert.equal(metricItem("p95", "s", { labels: {}, points: [[0, 0.5]] }, undefined, undefined, { value: 0.1, label: "x" }).note, undefined);
+});

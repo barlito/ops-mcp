@@ -12,7 +12,7 @@ test("disks carry the days until full parsed from predict_linear, null when not 
   const queries: string[] = [];
   const { call } = await connect([opsHostMetrics], {
     prom: fakeProm({
-      queryRange: async (q) => (q.includes("node_filesystem") ? [s({ host_name: "h1", mountpoint: "/" }, [50, 51]), s({ host_name: "h1", mountpoint: "/data" }, [10, 10])] : q.includes("node_load1") ? [s({ host_name: "h1" }, [0.5, 1.5])] : []),
+      queryRange: async (q) => (q.includes("node_filesystem") ? [s({ host_name: "h1", mountpoint: "/" }, [50, 51]), s({ host_name: "h1", mountpoint: "/data" }, [10, 10])] : q.includes("node_load1") && !q.startsWith("count(") ? [s({ host_name: "h1" }, [0.5, 1.5])] : []),
       query: async (q) => (queries.push(q), [{ labels: { host_name: "h1", mountpoint: "/" }, value: 12.3456 }]),
     }),
   });
@@ -45,4 +45,28 @@ test("host and service names are plain names: selector injection is refused befo
   const { call } = await connect([opsHostMetrics], { prom: fakeProm({ queryRange: async () => ((queried = true), []) }) });
   assert.ok((await call("ops_host_metrics", { server: "ovh-prod-1", host: 'h1"} or up{a="' })).isError);
   assert.equal(queried, false);
+});
+
+test("a window the data does not cover is summarised on the covered part, with the start said, and a non-filling disk is noted", async () => {
+  const end = 1780315200;
+  const steps: number[] = [];
+  const { call } = await connect([opsHostMetrics], {
+    now: () => new Date(end * 1000),
+    prom: fakeProm({
+      queryRange: async (q, _w, step) => {
+        if (q.startsWith("count(")) return [{ labels: {}, points: [[end - 7200, 1]] as Array<[number, number]> }];
+        steps.push(step);
+        return q.includes("node_filesystem") ? [{ labels: { host_name: "h1", mountpoint: "/data" }, points: [[end - 60, 10], [end, 10]] as Array<[number, number]> }] : [];
+      },
+      query: async () => [],
+    }),
+  });
+  const r = await call("ops_host_metrics", { server: "ovh-prod-1", since: "7d" });
+  assert.match(r.structuredContent?.summary as string, /; metrics only from 2026-06-01T10:00Z$/);
+  assert.ok(steps.every((s) => s === 135), `${steps}`);
+  const disk = (r.structuredContent?.items as Array<{ metric: string; note?: string; days_until_full?: number | null }>).find((i) => i.metric === "disk_used")!;
+  assert.match(disk.note!, /not filling within a year/);
+  assert.equal(disk.days_until_full, null);
+  const empty = (r.structuredContent?.items as Array<{ metric: string; note?: string }>).find((i) => i.metric === "cpu")!;
+  assert.match(empty.note!, /metrics only from/);
 });

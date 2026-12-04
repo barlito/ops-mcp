@@ -42,6 +42,11 @@ series("container_start_time_seconds", container("ovh-prod-1", "shop_web", "new"
 const tf = { ...base("ovh-prod-1"), service: "shop@swarm", method: "GET" };
 series("traefik_service_requests_total", { ...tf, code: "200" }, (_t, i) => i * STEP * 9);
 series("traefik_service_requests_total", { ...tf, code: "500" }, (_t, i) => i * STEP * 1);
+// A counter that moves rarely: 7, then 8 (50 min ago), then 9 (25 min ago). `now` is 30 min before the end of the data.
+const nowTs = end - 30 * 60;
+series("traefik_service_requests_total", { ...base("ovh-prod-1"), service: "sparse@swarm", method: "GET", code: "200" }, (t) => (t < nowTs - 50 * 60 ? 7 : t < nowTs - 25 * 60 ? 8 : 9));
+// One series whose start time changes twice (two restarts inside the last hour, same labels).
+series("container_start_time_seconds", container("ovh-prod-1", "restarty_web", "r"), (t) => (t < nowTs - 40 * 60 ? nowTs - 3 * 3600 : t < nowTs - 10 * 60 ? nowTs - 40 * 60 : nowTs - 10 * 60));
 for (const [le, share] of [["0.1", 0.5], ["0.5", 1], ["+Inf", 1]] as const) {
   series("traefik_service_request_duration_seconds_bucket", { ...tf, le }, (_t, i) => i * STEP * 10 * share);
 }

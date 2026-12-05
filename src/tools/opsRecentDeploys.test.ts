@@ -483,7 +483,33 @@ test("a failed deployment linked to a Swarm update is listed once, with that upd
   const items = r.structuredContent?.items as Item[];
   assert.equal(items.filter((i) => i.github?.deployment_id === 10).length, 2);
   assert.ok(items.filter((i) => i.github?.deployment_id === 10).every((i) => !i.github_only));
-  assert.doesNotMatch(r.structuredContent?.summary as string, /failed deploy/);
+  assert.match(r.structuredContent?.summary as string, /^1 failed deploy; /);
+  assert.equal(items[0]!.github.deployment_id, 10);
+});
+
+test("every failed deployment is counted once, linked or alone, and the updates whose deployment failed come first", async () => {
+  const gh: GitHubApi = {
+    recentDeployments: async (repo) =>
+      repo === "barlito/carapp"
+        ? [ghDeployment({ id: 10, ref: "v1.4.3", created_at: "2026-06-01T11:40:00Z", status: "error" }), ghDeployment({ id: 11, ref: "v1.4.4", created_at: "2026-06-01T11:50:00Z", status: "failure" })]
+        : repo === "barlito/shop"
+          ? [ghDeployment({ id: 20, ref: "main", created_at: "2026-06-01T11:25:00Z", creator: "github-actions" })]
+          : [],
+    deployment: async () => ghDeployment({ id: 1 }),
+  };
+  const r = await run(gh, { limit: 1 });
+  const items = r.structuredContent?.items as Item[];
+  assert.match(r.structuredContent?.summary as string, /^2 failed deploys; /);
+  assert.deepEqual(items.slice(0, 2).map((i) => [i.github.deployment_id, i.github_only ?? false]), [[11, true], [10, false]]);
+});
+
+test("started_at is never after at, and a task start outside [window.from, at + 5 min] is omitted", async () => {
+  const startOf = async (created: string) => {
+    const r = await (await connect([opsRecentDeploys], { cluster: workerSource([task("barlito/carapp:v1.5.0", created)]) })).call("ops_recent_deploys", { server: "ovh-prod-1" });
+    return (r.structuredContent?.items as Item[])[0]!;
+  };
+  assert.equal((await startOf(minute(58))).started_at, undefined);
+  assert.equal((await startOf(minute(42))).started_at, minute(42));
 });
 
 test("same tag with a digest on one side only is neither same_version nor silent", async () => {

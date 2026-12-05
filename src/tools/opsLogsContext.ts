@@ -15,7 +15,7 @@ type Item = z.infer<typeof ItemSchema>;
 
 export const opsLogsContext = defineTool({
   name: "ops_logs_context",
-  description: "Lines logged by one service around an instant (a few before, the line at that instant and a few after), oldest first. Use the ts of a line from ops_logs_query. Lines are redacted and cut to 400 characters. The window is the span actually covered (at most a day each side, never past now).",
+  description: "Lines logged by one service around an instant (a few before, the line at that instant and a few after), oldest first. Use the ts of a line from ops_logs_query. Lines are redacted and cut to 400 characters. The window is the span actually covered (at most a day each side, never past now). detected_level may be `unknown` for lines ingested before a Loki upgrade.",
   inputSchema: z.object({
     server: nameParam.describe("Server slug (see ops_list_servers)."),
     service: nameParam.describe("Full Swarm service name, e.g. carapp_php."),

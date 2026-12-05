@@ -42,7 +42,7 @@ async function countRows(loki: LokiApi, scope: ScopeParams, levels: ReturnType<t
 export const opsLogsSummary = defineTool({
   name: "ops_logs_summary",
   description:
-    "Start here for log triage: line counts per service and level at or above level_min, plus the top recurring error patterns (ids, numbers and addresses normalised) with first/last seen (within the sample) and one redacted example. Counts cover the window (capped at 7d), patterns the last 24h of it; when that holds more than 5000 lines, patterns come from a sample shared across the busiest services (the summary says: patterns sampled across services, newest N of M lines; flagged sampled on each pattern: count is then what the newest-first sample saw and ranks the top, count_max the most it can be given the exact line count of its service, estimate (≈) a point value).",
+    "Start here for log triage: line counts per service and level at or above level_min, plus the top recurring error patterns (ids, numbers and addresses normalised) with first/last seen (within the sample) and one redacted example. Counts cover the window (capped at 7d), patterns the last 24h of it; when that holds more than 5000 lines, patterns come from a sample shared across the busiest services (the summary says: patterns sampled across services, newest N of M lines; flagged sampled on each pattern: count is then what the newest-first sample saw and ranks the top, count_max the most it can be given the exact line count of its service, estimate (≈) a point value). Sampled counts (`estimate`) are approximate: rely on `count` (seen) and `count_max`.",
   inputSchema: z.object({
     ...scopeShape,
     level_min: z.enum(LEVELS).default("warn").describe("Lowest level counted (default warn)."),

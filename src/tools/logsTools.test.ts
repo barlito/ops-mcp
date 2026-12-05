@@ -108,7 +108,7 @@ test("ops_logs_summary: counts query, window caps, pattern grouping and size", a
   const { call } = await connect([opsLogsSummary], { loki });
   const r = await call("ops_logs_summary", { since: "10d" });
   assert.ok(!r.isError, textOf(r));
-  assert.match(loki.instants[0]!.query, /^sum by \(server, service_name, detected_level\) \(count_over_time\(\{server=~"\.\+"\} \| detected_level=~"warn\|error\|critical\|fatal" \[604800s\]\)\)$/);
+  assert.match(loki.instants[0]!.query, /^sum by \(server, service_name, detected_level\) \(count_over_time\(\{server=~"\.\+"\} \[604800s\]\)\)$/);
   const sample = loki.ranges[0]!;
   assert.equal(sample.end - sample.start, BigInt(DAY) * 1_000_000n);
   const out = items(r);
@@ -118,6 +118,41 @@ test("ops_logs_summary: counts query, window caps, pattern grouping and size", a
   assert.deepEqual(out.filter((i) => i.kind === "count").map((i) => [i.level, i.count]), [["error", 30], ["warn", 4]]);
   assert.match(env(r).summary, /34 lines at warn\+ across 1 service, 1 pattern \(window capped at 7d, patterns from the last 24h, patterns sampled across services: newest 30 of 34 lines \(newest-first sample\)\)/);
   assert.ok(Buffer.byteLength(JSON.stringify(r.structuredContent)) < 4096);
+});
+
+test("ops_logs_summary counts unknown lines apart and flags services above 20% unclassified", async () => {
+  const loki = new FakeLoki(lines(3));
+  const row = (service_name: string, detected_level: string, n: string) => ({ labels: { server: "ovh-prod-1", service_name, detected_level }, points: [[1, n]] as Array<[number, string]> });
+  loki.instant = {
+    type: "series",
+    series: [row("ytcg", "unknown", "90"), row("ytcg", "info", "8"), row("ytcg", "error", "2"), row("carapp", "unknown", "1"), row("carapp", "warn", "9"), row("carapp", "debug", "90"), { labels: { server: "ovh-prod-1", service_name: "old" }, points: [[1, "5"]] }],
+  };
+  const { call } = await connect([opsLogsSummary], { loki });
+  const r = await call("ops_logs_summary", { since: "1h" });
+  const counts = items(r).filter((i) => i.kind === "count");
+  const unknown = (service: string) => counts.find((i) => i.service === service && i.level === "unknown")!;
+  assert.equal(unknown("ytcg").count, 90);
+  assert.equal(unknown("ytcg").unclassified_pct, 90);
+  assert.equal(unknown("ytcg").unreliable, true);
+  assert.equal(unknown("carapp").unclassified_pct, 1);
+  assert.equal(unknown("carapp").unreliable, undefined);
+  assert.equal(unknown("old").count, 5);
+  assert.equal(unknown("old").unreliable, true);
+  assert.ok(!counts.some((i) => i.level === "debug" || i.level === "info"));
+  assert.equal(counts[0]!.service, "ytcg");
+  assert.match(env(r).summary, /^2 services with >20% unclassified lines, their error counts are unreliable\. 11 lines at warn\+ across 2 services, 96 unclassified \(unknown\)/);
+  assert.match(textOf(r), /ytcg unknown x90 \(90% of the service's lines, error counts unreliable\)/);
+});
+
+test("ops_logs_query can select unknown lines and does not hide them by default", async () => {
+  const loki = new FakeLoki([{ ns: ns(1000), line: "plain text", labels: { detected_level: "unknown" } }]);
+  const { call } = await connect([opsLogsQuery], { loki });
+  const all = await call("ops_logs_query", {});
+  assert.equal(loki.ranges[0]!.query, '{server=~".+"}');
+  assert.equal(items(all)[0]!.level, "unknown");
+  const only = await call("ops_logs_query", { level: "unknown" });
+  assert.ok(!only.isError, textOf(only));
+  assert.equal(loki.ranges[1]!.query, '{server=~".+"} | detected_level=~"unknown|"');
 });
 
 test("ops_logs_summary pages the sample past Loki's 1000-line page", async () => {

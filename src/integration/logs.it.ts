@@ -12,6 +12,7 @@ const SERVER = "ovh-prod-1";
 const API = { server: SERVER, deployment_environment: "production", host_name: "node-1", service_namespace: "shop", service_name: "shop_api", container: "shop_api.1.abc" };
 const WORKER = { ...API, service_name: "shop_worker", container: "shop_worker.1.def" };
 const OTHER = { ...API, server: "lab", service_namespace: "tools", service_name: "tools_cron", container: "tools_cron.1.ghi" };
+const LEGACY = { ...API, service_name: "shop_legacy", container: "shop_legacy.1.jkl" };
 
 const baseMs = Date.now() - 10 * 60_000;
 let tick = 0;
@@ -26,6 +27,7 @@ const apiLines = [
 ];
 const workerLines = Array.from({ length: 3 }, (_, i) => `level=error msg="queue timeout after ${30 + i}s"`);
 const otherLines = ["level=error msg=\"cron failed\" job=nightly"];
+const legacyLines = Array.from({ length: 4 }, (_, i) => `plain text without any level ${i}`);
 
 async function push(streams: Array<{ stream: Record<string, string>; lines: string[] }>): Promise<void> {
   const body = { streams: streams.map((s) => ({ stream: s.stream, values: s.lines.map((l) => [stamp(), l]) })) };
@@ -52,6 +54,7 @@ before(async () => {
     { stream: API, lines: apiLines },
     { stream: WORKER, lines: workerLines },
     { stream: OTHER, lines: otherLines },
+    { stream: LEGACY, lines: legacyLines },
   ]);
   // Loki serves recent writes straight from the ingester: wait until the last one is visible.
   for (let i = 0; i < 30; i++) {
@@ -74,7 +77,7 @@ test("ops_logs_summary groups the repeated error under one pattern, redacts, and
   assert.equal(payment.pattern, 'level=error msg="payment failed" order=<n> user=<uuid> ip=<ip>');
   assert.ok(!JSON.stringify(items).includes("Sup3rSecretPw"));
   const counts = items.filter((i) => i.kind === "count").map((i) => `${i.service}/${i.level}/${i.count}`).sort();
-  assert.deepEqual(counts, ["shop_api/error/13", "shop_api/warn/1", "shop_worker/error/3"]);
+  assert.deepEqual(counts, ["shop_api/error/13", "shop_api/warn/1", "shop_legacy/unknown/4", "shop_worker/error/3"]);
   assert.ok(Buffer.byteLength(JSON.stringify(r.structuredContent)) < 4096, `summary is ${Buffer.byteLength(JSON.stringify(r.structuredContent))} bytes`);
   assert.ok(Buffer.byteLength(textOf(r)) < 4096);
 });
@@ -151,4 +154,17 @@ test("raw queries never surface a parsed password field, in lines or in metric l
   assert.ok(!JSON.stringify(metric.structuredContent).includes("hunter2"));
   assert.ok(!textOf(metric).includes("hunter2"));
   assert.equal(env(metric).items[0]!.labels.password, "[REDACTED]");
+});
+
+test("unclassified lines are counted apart, flagged, and selectable", async () => {
+  const { call } = await connect([opsLogsSummary, opsLogsQuery], { loki, now: () => new Date() });
+  const summary = env(await call("ops_logs_summary", { since: "1h", server: SERVER, service: "shop_legacy", level_min: "trace" }));
+  assert.deepEqual(summary.items.filter((i) => i.kind === "count").map((i) => [i.level, i.count, i.unreliable]), [["unknown", 4, true]]);
+  assert.match(summary.summary, /^1 service with >20% unclassified lines/);
+
+  const only = env(await call("ops_logs_query", { server: SERVER, level: "unknown" }));
+  assert.equal(only.items.length, 4);
+  assert.ok(only.items.every((i) => i.level === "unknown"));
+  const all = env(await call("ops_logs_query", { server: SERVER, service: "shop_legacy" }));
+  assert.equal(all.items.length, 4);
 });

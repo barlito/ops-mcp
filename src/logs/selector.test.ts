@@ -49,3 +49,7 @@ test("level filters use fixed enum values from a minimum", () => {
   assert.deepEqual(levelsFrom("error"), ["error", "critical", "fatal"]);
   assert.equal(levelFilter(levelsFrom("warn")), '| detected_level=~"warn|error|critical|fatal"');
 });
+
+test("the unknown level also matches lines without a detected_level", () => {
+  assert.equal(levelFilter(["unknown"]), '| detected_level=~"unknown|"');
+});

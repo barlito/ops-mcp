@@ -288,3 +288,26 @@ test("only a quoted URL after No route found for is normalised, and the method k
   assert.equal(fingerprint("no route found for the thing in the config file"), "no route found for the thing in the config file");
   assert.equal(fingerprint("No route found for the thing"), "No route found for the thing");
 });
+
+test("JSON lines are grouped by channel and message, whatever their context", () => {
+  const monolog = (id: number, uri: string): LogEntry => ({
+    ns: BigInt(id), server: "s", service: "carapp_php", level: "error",
+    line: JSON.stringify({ message: "Uncaught PHP Exception NotFoundHttpException", context: { id, uri }, level: 400, level_name: "ERROR", channel: "request", datetime: `2026-12-05T10:00:0${id}+00:00`, extra: { user: `u${id}` } }),
+  });
+  const groups = groupPatterns([monolog(1, "/.env"), monolog(2, "/wp-admin/setup.php")]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0]!.count, 2);
+  assert.equal(groups[0]!.full, "request: Uncaught PHP Exception NotFoundHttpException");
+  assert.match(groups[0]!.example, /"extra"/);
+  const msg = groupPatterns([{ ns: 1n, server: "s", service: "x", level: "info", line: '{"msg":"job 12 done","level":"info"}' }]);
+  assert.equal(msg[0]!.full, "job <n> done");
+});
+
+test("non-JSON and malformed JSON lines keep the whole-line pattern", () => {
+  const entry = (line: string): LogEntry => ({ ns: 1n, server: "s", service: "x", level: "error", line });
+  assert.equal(groupPatterns([entry("disk full on /var")])[0]!.full, "disk full on /var");
+  const broken = '{"message":"boom","context":{"id":12';
+  assert.equal(groupPatterns([entry(broken)])[0]!.full, fingerprint(broken));
+  const noMessage = '{"level":"error","code":5}';
+  assert.equal(groupPatterns([entry(noMessage)])[0]!.full, fingerprint(noMessage));
+});

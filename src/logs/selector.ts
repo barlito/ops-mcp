@@ -48,7 +48,12 @@ function boundedFilter(value: string, what: string): string {
 
 export const levelsFrom = (min: Level): Level[] => LEVELS.slice(LEVELS.indexOf(min));
 
-// detected_level is structured metadata: filtered after the stream selector.
-export const levelFilter = (levels: Level[]): string => `| detected_level=~"${levels.join("|")}"`;
+// Loki's own class for lines it could not classify.
+export const UNKNOWN = "unknown";
+export const QUERY_LEVELS = [...LEVELS, UNKNOWN] as const;
+
+// detected_level is structured metadata: filtered after the stream selector. `unknown` also covers lines without the label
+// (ingested before level detection): the trailing empty alternative matches them.
+export const levelFilter = (levels: Array<Level | typeof UNKNOWN>): string => `| detected_level=~"${levels.join("|")}${levels.includes(UNKNOWN) ? "|" : ""}"`;
 
 export const logQuery = (...parts: Array<string | undefined>): string => parts.filter(Boolean).join(" ");

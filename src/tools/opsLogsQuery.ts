@@ -4,7 +4,7 @@ import { fetchEntries } from "../logs/fetch";
 import { cleanLine } from "../logs/fingerprint";
 import { DAY_MS } from "../logs/patterns";
 import { isoNs, toNs } from "../logs/time";
-import { LEVELS, levelFilter, lineFilters, logQuery, selector } from "../logs/selector";
+import { QUERY_LEVELS, levelFilter, lineFilters, logQuery, selector } from "../logs/selector";
 import { clampWindow, cursorParam, DEFAULT_MAX_BYTES, decodeCursor, defineTool, encodeCursor, envelopeSchema, limitParam, resolveServers, resolveWindow, scopeShape } from "./contract";
 
 const ItemSchema = z.object({ ts: z.string(), server: z.string(), service: z.string(), level: z.string(), line: z.string() });
@@ -28,12 +28,12 @@ function fitFirstLine(line: string, fixedBytes: number, maxBytes: number): strin
 export const opsLogsQuery = defineTool({
   name: "ops_logs_query",
   description:
-    "Search container logs (Loki) by server, stack, service, substring (contains), RE2 regex and level. Lines are redacted and cut to 400 characters, newest first by default; window capped at 24h. Follow next_cursor to page. detected_level may be `unknown` for lines ingested before a Loki upgrade.",
+    "Search container logs (Loki) by server, stack, service, substring (contains), RE2 regex and level. Lines are redacted and cut to 400 characters, newest first by default; window capped at 24h. Follow next_cursor to page. detected_level is `unknown` for lines Loki could not classify (unrecognised formats) and for lines ingested before a Loki upgrade; they are returned unless a level filter excludes them.",
   inputSchema: z.object({
     ...scopeShape,
     contains: z.string().optional().describe("Case-sensitive substring the line must contain."),
     regex: z.string().optional().describe("RE2 regex the line must match (no lookaround or backreferences)."),
-    level: z.enum(LEVELS).optional().describe("Exact detected log level."),
+    level: z.enum(QUERY_LEVELS).optional().describe("Exact detected log level; `unknown` selects the lines Loki could not classify (without a level filter they are returned too)."),
     limit: limitParam(50, 200),
     direction: z.enum(["backward", "forward"]).default("backward").describe("backward = newest first, forward = oldest first."),
     cursor: cursorParam,

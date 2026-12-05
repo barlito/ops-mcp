@@ -28,7 +28,7 @@ function fitFirstLine(line: string, fixedBytes: number, maxBytes: number): strin
 export const opsLogsQuery = defineTool({
   name: "ops_logs_query",
   description:
-    "Search container logs (Loki) by server, stack, service, substring (contains), RE2 regex and level. Lines are redacted and cut to 400 characters, newest first by default; window capped at 24h. Follow next_cursor to page.",
+    "Search container logs (Loki) by server, stack, service, substring (contains), RE2 regex and level. Lines are redacted and cut to 400 characters, newest first by default; window capped at 24h. Follow next_cursor to page. detected_level may be `unknown` for lines ingested before a Loki upgrade.",
   inputSchema: z.object({
     ...scopeShape,
     contains: z.string().optional().describe("Case-sensitive substring the line must contain."),

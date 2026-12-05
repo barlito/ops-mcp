@@ -61,6 +61,23 @@ export function fingerprint(line: string): string {
   return out.replace(/\s+/g, " ").trim();
 }
 
+const MAX_JSON_CHARS = 16 * 1024;
+
+// A JSON log line (Monolog, `msg`-style) is grouped by its message, prefixed by its channel, so context, extra and datetime never split a pattern.
+function jsonBasis(line: string): string {
+  if (!line.startsWith("{") || line.length > MAX_JSON_CHARS) return line;
+  try {
+    const o: unknown = JSON.parse(line);
+    if (typeof o !== "object" || o === null) return line;
+    const { message, msg, channel } = o as Record<string, unknown>;
+    const text = typeof message === "string" ? message : typeof msg === "string" ? msg : undefined;
+    if (text === undefined) return line;
+    return typeof channel === "string" && channel ? `${channel}: ${text}` : text;
+  } catch {
+    return line;
+  }
+}
+
 export interface LogEntry {
   ns: bigint;
   server: string;
@@ -130,7 +147,7 @@ export function groupPatterns(entries: LogEntry[] & { truncated?: boolean }, exa
       break;
     }
     const clean = cleanLine(e.line, Infinity);
-    const full = fingerprint(clean);
+    const full = fingerprint(jsonBasis(clean));
     const key = [e.server, e.service, e.level, hashOf(full)].join("\u0000");
     const g = groups.get(key);
     if (!g) {

@@ -13,7 +13,7 @@
     "test.integration": "tsx --test $(find src -name '*.it.ts' | sort)"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "better-sqlite3": "^13.1.1",
     "express": "^5.1.0",
     "yaml": "^2.9.1",
